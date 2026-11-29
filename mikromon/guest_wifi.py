@@ -315,6 +315,14 @@ def _unavailable_html() -> str:
             "<p>Please ask the venue for help.</p></main></body></html>")
 
 
+def _device_filter(value) -> str:
+    """Router names in filters obey the same rules as names in portal rows."""
+    dev = _text(value, "device", 64)
+    if dev and not _DEVICE.match(dev):
+        raise GuestWifiError("device must be a router name like 'R1'.")
+    return dev
+
+
 # ---------------------------------------------------------------------------
 # Storage
 # ---------------------------------------------------------------------------
@@ -408,6 +416,8 @@ class GuestWifiStore:
                                if k in existing.keys()})
             merged.update(given)
             values = _validate(merged)
+            device_moved = (existing is not None and
+                            values["device"] != existing["device"])
             if values["device"]:
                 # A named router gets one active portal. RouterOS user names
                 # are global on that box, so two portals for the same device
@@ -442,6 +452,14 @@ class GuestWifiStore:
                         ") VALUES (" + ", ".join("?" for _ in cols) + ")",
                         [sealed[c] for c in cols])
                     new_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+                if device_moved:
+                    # Leads belong to the router that captured them. When a
+                    # portal is reassigned, carry its history with it so the
+                    # old router cannot keep showing another site's guests.
+                    self.db.execute(
+                        "UPDATE guest_leads SET device=? "
+                        "WHERE org_id=? AND portal_id=?",
+                        (values["device"], org_id, existing["id"]))
                 self.db.commit()
             except sqlite3.IntegrityError as exc:
                 self.db.rollback()
@@ -450,30 +468,50 @@ class GuestWifiStore:
             return self._row(self.db.execute(
                 "SELECT * FROM guest_portals WHERE id=?", (new_id,)).fetchone())
 
-    def get_portal(self, org_id, portal_id=None, device=None) -> dict | None:
-        """One portal for this org: an explicit id, a router's own, or default."""
+    def get_portal(self, org_id, portal_id=None, device=None, *,
+                   exact_device=False) -> dict | None:
+        """One portal for this org: an explicit id, a router's own, or default.
+
+        ``exact_device`` is for per-device pages: a router with no portal of
+        its own gets None, never somebody else's or the org-wide default.
+        """
+        if exact_device:
+            # A per-device page must not borrow the org-wide default, even
+            # when it was handed a portal id or an empty/blank router name.
+            dev = _device_filter(device)
+            if not dev:
+                return None
+            with self._lock:
+                row = self.db.execute(
+                    "SELECT * FROM guest_portals WHERE org_id=? AND device=? "
+                    "ORDER BY id DESC LIMIT 1", (org_id, dev)).fetchone()
+                return self._row(row)
         with self._lock:
             if portal_id not in (None, ""):
                 row = self.db.execute(
                     "SELECT * FROM guest_portals WHERE id=? AND org_id=?",
                     (portal_id, org_id)).fetchone()
             elif device:
+                dev = _device_filter(device)
                 row = self.db.execute(
                     "SELECT * FROM guest_portals WHERE org_id=? AND "
                     "(device=? OR device='') "
                     "ORDER BY (device<>'') DESC, id DESC LIMIT 1",
-                    (org_id, device)).fetchone()
+                    (org_id, dev)).fetchone()
             else:
                 row = self.db.execute(
                     "SELECT * FROM guest_portals WHERE org_id=? AND device='' "
                     "ORDER BY id DESC LIMIT 1", (org_id,)).fetchone()
             return self._row(row)
 
-    def list_portals(self, org_id) -> list[dict]:
+    def list_portals(self, org_id, *, device=None) -> list[dict]:
+        sql = "SELECT * FROM guest_portals WHERE org_id=?"
+        args = [org_id]
+        if device is not None:
+            sql += " AND device=?"
+            args.append(_device_filter(device))
         with self._lock:
-            rows = self.db.execute(
-                "SELECT * FROM guest_portals WHERE org_id=? ORDER BY id DESC",
-                (org_id,)).fetchall()
+            rows = self.db.execute(sql + " ORDER BY id DESC", args).fetchall()
             return [self._row(r) for r in rows]
 
     def get_portal_by_slug(self, slug) -> dict | None:
@@ -549,12 +587,26 @@ class GuestWifiStore:
                 "SELECT * FROM guest_leads WHERE id=?",
                 (cur.lastrowid,)).fetchone())
 
-    def _lead_query(self, org_id, portal_id, search):
-        sql = "SELECT * FROM guest_leads WHERE org_id=?"
+    @staticmethod
+    def _lead_filters(org_id, portal_id=None, device=None):
+        """Shared WHERE clause for lead lists, stats and CSV exports."""
+        sql = " WHERE org_id=?"
         args = [org_id]
         if portal_id not in (None, ""):
             sql += " AND portal_id=?"
             args.append(portal_id)
+        if device not in (None, ""):
+            # Leads written before portals carried a device name still belong
+            # to that router when their portal does.
+            dev = _device_filter(device)
+            sql += (" AND (device=? OR portal_id IN (SELECT id "
+                    "FROM guest_portals WHERE org_id=? AND device=?))")
+            args.extend([dev, org_id, dev])
+        return sql, args
+
+    def _lead_query(self, org_id, portal_id, search, device=None):
+        where, args = self._lead_filters(org_id, portal_id, device)
+        sql = "SELECT * FROM guest_leads" + where
         if search:
             # Escape LIKE metacharacters: a search for '%' must mean a
             # percent sign, not "every lead in the organisation".
@@ -565,18 +617,19 @@ class GuestWifiStore:
             args.extend([f"%{like}%"] * 5)
         return sql, args
 
-    def list_leads(self, org_id, *, portal_id=None, search="", limit=200,
-                   offset=0) -> list[dict]:
+    def list_leads(self, org_id, *, portal_id=None, device=None, search="",
+                   limit=200, offset=0) -> list[dict]:
         limit = _number(limit, "limit", 0, 1000, integer=True)
         offset = _number(offset, "offset", 0, 2_000_000_000, integer=True)
-        sql, args = self._lead_query(org_id, portal_id, search)
+        sql, args = self._lead_query(org_id, portal_id, search, device=device)
         sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
         args += [limit, offset]
         with self._lock:
             return [dict(r) for r in self.db.execute(sql, args).fetchall()]
 
-    def lead_stats(self, org_id) -> dict:
+    def lead_stats(self, org_id, *, device=None, portal_id=None) -> dict:
         now = time.time()
+        where, args = self._lead_filters(org_id, portal_id, device)
         with self._lock:
             row = self.db.execute(
                 "SELECT COUNT(*) AS total, "
@@ -584,9 +637,9 @@ class GuestWifiStore:
                 "SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END) AS d7, "
                 "SUM(CASE WHEN created_at>=? THEN 1 ELSE 0 END) AS d30, "
                 "SUM(marketing_optin) AS optin "
-                "FROM guest_leads WHERE org_id=?",
-                (now - 86400, now - 7 * 86400, now - 30 * 86400,
-                 org_id)).fetchone()
+                "FROM guest_leads" + where,
+                [now - 86400, now - 7 * 86400, now - 30 * 86400] + args
+            ).fetchone()
         total = int(row["total"] or 0)
         optin = int(row["optin"] or 0)
         return {"total": total, "last_24h": int(row["d1"] or 0),
@@ -604,8 +657,8 @@ class GuestWifiStore:
         cell = "" if value is None else str(value)
         return "'" + cell if cell[:1] in ("=", "+", "-", "@", "\t", "\r") else cell
 
-    def export_leads_csv(self, org_id, *, portal_id=None) -> str:
-        sql, args = self._lead_query(org_id, portal_id, "")
+    def export_leads_csv(self, org_id, *, portal_id=None, device=None) -> str:
+        sql, args = self._lead_query(org_id, portal_id, "", device=device)
         sql += " ORDER BY created_at DESC, id DESC"
         with self._lock:
             rows = self.db.execute(sql, args).fetchall()

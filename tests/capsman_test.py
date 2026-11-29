@@ -893,6 +893,431 @@ check("even a very long, multi-line failure is stored safely",
           for c in nasty_store.list_controllers(1)))
 nasty_store.close()
 
+print("\nPer-device CAPsMAN: the same profile name on two different routers")
+
+dev_store = C.CapsmanStore(os.path.join(TMP, "per-device.db"))
+dev_org = 10
+r1_profile = dev_store.upsert_ssid(dev_org, {
+    "name": "staff", "device": "R1", "ssid": "R1 Staff", "purpose": "staff",
+    "vlan_id": 11, "passphrase": "r1-pass-2026"})
+r2_profile = dev_store.upsert_ssid(dev_org, {
+    "name": "staff", "device": "R2", "ssid": "R2 Staff", "purpose": "staff",
+    "vlan_id": 22, "passphrase": "r2-pass-2026"})
+check("two routers can share a profile name with different SSIDs and VLANs",
+      r1_profile["id"] != r2_profile["id"]
+      and [r["id"] for r in dev_store.list_ssids(dev_org, device="R1")]
+      == [r1_profile["id"]]
+      and [r["id"] for r in dev_store.list_ssids(dev_org, device="R2")]
+      == [r2_profile["id"]]
+      and r1_profile["ssid"] == "R1 Staff" and r1_profile["vlan_id"] == 11
+      and r2_profile["ssid"] == "R2 Staff" and r2_profile["vlan_id"] == 22
+      and len(dev_store.list_ssids(dev_org)) == 2)
+check("an update by name stays on the device that owns the profile",
+      dev_store.upsert_ssid(dev_org, {"name": "staff", "device": "R2",
+                                      "ssid": "R2 Staff (new)"})["id"]
+      == r2_profile["id"]
+      and dev_store.list_ssids(dev_org, device="R1")[0]["ssid"]
+      == "R1 Staff")
+bad, why = refuses(dev_store.upsert_ssid, dev_org,
+                   {"id": r1_profile["id"], "device": "R2",
+                    "ssid": "Stolen from R1"})
+check("a submitted device name cannot take over another router's "
+      "profile by id",
+      bad and "device" in why.lower()
+      and dev_store.list_ssids(dev_org, device="R1")[0]["ssid"]
+      == "R1 Staff")
+bad_kw, why_kw = refuses(dev_store.upsert_ssid, dev_org,
+                         {"id": r1_profile["id"], "ssid": "Stolen again"},
+                         device="R2")
+check("an explicit device argument cannot take over another router's profile",
+      bad_kw and "device" in why_kw.lower()
+      and dev_store.list_ssids(dev_org, device="R1")[0]["ssid"]
+      == "R1 Staff")
+by_id_dev = dev_store.upsert_ssid(
+    dev_org, {"id": r1_profile["id"], "ssid": "R1 Staff (by id)"})
+check("an id-only upsert keeps the profile on its original router",
+      by_id_dev["device"] == "R1"
+      and dev_store.list_ssids(dev_org, device="R1")[0]["ssid"]
+      == "R1 Staff (by id)"
+      and dev_store.list_ssids(dev_org, device="R2")[0]["ssid"]
+      == "R2 Staff (new)")
+check("delete is device-scoped as well",
+      dev_store.delete_ssid(dev_org, r1_profile["id"], device="R2") is False
+      and dev_store.delete_ssid(dev_org, r1_profile["id"], device="R1")
+      is True
+      and dev_store.delete_ssid(dev_org, r2_profile["id"], device="R1")
+      is False)
+
+r1_profile = dev_store.upsert_ssid(dev_org, {
+    "name": "staff", "device": "R1", "ssid": "R1 Staff", "purpose": "staff",
+    "vlan_id": 11, "passphrase": "r1-pass-2026"})
+r1_mac = "AA:BB:CC:00:00:01"
+r2_mac = "AA:BB:CC:00:00:02"
+shared_mac = "AA:BB:CC:00:00:03"
+dev_store.block_mac(dev_org, r1_mac, device="R1", reason="r1 rogue")
+dev_store.block_mac(dev_org, r2_mac, device="R2", reason="r2 rogue")
+shared_r1 = dev_store.block_mac(dev_org, shared_mac, device="R1",
+                                reason="r1 shared")
+shared_r2 = dev_store.block_mac(dev_org, shared_mac, device="R2",
+                                reason="r2 shared")
+check("the same MAC can be blocked on two routers with different reasons",
+      shared_r1["id"] != shared_r2["id"]
+      and [b["mac"] for b in dev_store.list_blocked_macs(dev_org, device="R1")]
+      == [shared_mac, r1_mac]
+      and [b["mac"] for b in dev_store.list_blocked_macs(dev_org, device="R2")]
+      == [shared_mac, r2_mac]
+      and len(dev_store.list_blocked_macs(dev_org)) == 4)
+check("unblocking one router leaves the other router's block alone",
+      dev_store.unblock_mac(dev_org, shared_mac, device="R2") is True
+      and [b["mac"] for b in dev_store.list_blocked_macs(dev_org, device="R2")]
+      == [r2_mac]
+      and shared_mac in [b["mac"] for b in
+                         dev_store.list_blocked_macs(dev_org, device="R1")])
+legacy_mac = "AA:BB:CC:00:00:04"
+dev_store.block_mac(dev_org, legacy_mac)
+check("a device-less unblock only touches the legacy bucket, never R1 or R2",
+      dev_store.unblock_mac(dev_org, shared_mac) is False
+      and r1_mac in [b["mac"] for b in
+                     dev_store.list_blocked_macs(dev_org, device="R1")]
+      and r2_mac in [b["mac"] for b in
+                     dev_store.list_blocked_macs(dev_org, device="R2")]
+      and dev_store.unblock_mac(dev_org, legacy_mac) is True
+      and dev_store.list_blocked_macs(dev_org, device="") == [])
+bad, why = refuses(dev_store.block_mac, dev_org, r1_mac, device="bad/router")
+check("an invalid router name is refused before it reaches SQLite",
+      bad and "device" in why.lower())
+
+dev_store.set_controller(dev_org, "R1")
+dev_store.set_controller(dev_org, "R2", driver="legacy")
+check("get_controller returns just the requested router's controller",
+      dev_store.get_controller(dev_org, "R1")["driver"] == "auto"
+      and dev_store.get_controller(dev_org, "R2")["driver"] == "legacy"
+      and dev_store.get_controller(dev_org, "R9") is None)
+
+cfg_r1 = types.SimpleNamespace(name="R1")
+r1_state = clone(WIFI_EMPTY)
+r2_state = clone(WIFI_EMPTY)
+connected = []
+
+
+def device_connect(one_cfg):
+    connected.append(one_cfg.name)
+    state = r1_state if one_cfg.name == "R1" else r2_state
+    return Pusher(one_cfg, FakeApi(state), dry_run=False, user="ops")
+
+
+result = C.sync_controller(dev_org, dev_store, cfg_r1,
+                           connect_fn=device_connect, user="ops")
+r1_configs = [r["ssid"] for r in r1_state.get(W_CFG, [])
+              if str(r.get("comment", "")).startswith(C.TAG + "cfg:")]
+r1_acl = [r.get("mac-address") for r in r1_state.get(W_ACL, [])]
+check("sync_controller pushes only this router's profiles and blocked MACs",
+      connected == ["R1"] and result["device"] == "R1"
+      and result["status"] == "ok" and result["changes"] > 0
+      and r1_configs == ["R1 Staff"]
+      and r1_mac in r1_acl and shared_mac in r1_acl and r2_mac not in r1_acl)
+check("the other router's state is untouched by a single-device sync",
+      r2_state == clone(WIFI_EMPTY))
+check("sync status is persisted on the selected controller only",
+      dev_store.get_controller(dev_org, "R1")["last_sync_status"]
+      == result["status"]
+      and dev_store.get_controller(dev_org, "R2")["last_sync_status"] == "")
+
+auto_state = clone(WIFI_EMPTY)
+
+
+def auto_connect(one_cfg):
+    return Pusher(one_cfg, FakeApi(auto_state), dry_run=False)
+
+
+auto_result = C.sync_controller(
+    dev_org, dev_store, types.SimpleNamespace(name="R3"),
+    connect_fn=auto_connect)
+check("sync creates a missing controller row so its status can be stored",
+      auto_result["status"] in ("ok", "unchanged")
+      and dev_store.get_controller(dev_org, "R3")["last_sync_status"]
+      == auto_result["status"])
+
+dev_store.set_controller(dev_org, "R4", enabled=False)
+paused_calls = []
+
+
+def paused_connect(one_cfg):
+    paused_calls.append(one_cfg.name)
+    return Pusher(one_cfg, FakeApi(clone(WIFI_EMPTY)), dry_run=False)
+
+
+paused = C.sync_controller(dev_org, dev_store,
+                           types.SimpleNamespace(name="R4"),
+                           connect_fn=paused_connect)
+check("sync_controller honours a paused controller instead of pushing anyway",
+      paused_calls == [] and set(paused)
+      == {"device", "status", "changes", "summary", "error"}
+      and paused["status"] == "error"
+      and "disabled" in paused["summary"].lower()
+      and paused["changes"] == 0
+      and dev_store.get_controller(dev_org, "R4")["last_sync_status"]
+      == "error")
+
+fleet_dev_org = 11
+dev_store.upsert_ssid(fleet_dev_org, {
+    "name": "staff", "device": "R1", "ssid": "Fleet R1 Staff",
+    "purpose": "staff",
+    "vlan_id": 31, "passphrase": "fleet-r1-2026"})
+dev_store.upsert_ssid(fleet_dev_org, {
+    "name": "staff", "device": "R2", "ssid": "Fleet R2 Staff",
+    "purpose": "staff",
+    "vlan_id": 32, "passphrase": "fleet-r2-2026"})
+dev_store.block_mac(fleet_dev_org, "AA:BB:CC:00:00:21", device="R1")
+dev_store.block_mac(fleet_dev_org, "AA:BB:CC:00:00:22", device="R2")
+dev_store.set_controller(fleet_dev_org, "R1")
+dev_store.set_controller(fleet_dev_org, "R2")
+fleet_device_states = {"R1": clone(WIFI_EMPTY), "R2": clone(WIFI_EMPTY)}
+
+
+def fleet_device_connect(one_cfg):
+    return Pusher(one_cfg, FakeApi(fleet_device_states[one_cfg.name]),
+                  dry_run=False)
+
+
+fleet_device_results = C.sync_all_controllers(
+    fleet_dev_org, dev_store, [cfg_r1, types.SimpleNamespace(name="R2")],
+    connect_fn=fleet_device_connect)
+fleet_r1_ssids = [r["ssid"] for r in fleet_device_states["R1"].get(W_CFG, [])
+                  if str(r.get("comment", "")).startswith(C.TAG + "cfg:")]
+fleet_r2_ssids = [r["ssid"] for r in fleet_device_states["R2"].get(W_CFG, [])
+                  if str(r.get("comment", "")).startswith(C.TAG + "cfg:")]
+fleet_r1_acl = [r["mac-address"]
+                for r in fleet_device_states["R1"].get(W_ACL, [])]
+fleet_r2_acl = [r["mac-address"]
+                for r in fleet_device_states["R2"].get(W_ACL, [])]
+check("sync_all publishes each router's own profiles and MACs, not a "
+      "fleet-wide mix",
+      [r["device"] for r in fleet_device_results] == ["R1", "R2"]
+      and fleet_r1_ssids == ["Fleet R1 Staff"]
+      and fleet_r2_ssids == ["Fleet R2 Staff"]
+      and fleet_r1_acl == ["AA:BB:CC:00:00:21"]
+      and fleet_r2_acl == ["AA:BB:CC:00:00:22"])
+
+print("\nLegacy SQLite migration: old rows kept, device keys added in place")
+
+legacy_path = os.path.join(TMP, "legacy-capsman.db")
+old_db = sqlite3.connect(legacy_path)
+old_db.executescript("""
+CREATE TABLE capsman_ssids (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    ssid TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    vlan_id INTEGER,
+    security_mode TEXT NOT NULL DEFAULT 'wpa2-psk',
+    passphrase TEXT NOT NULL DEFAULT '',
+    client_isolation INTEGER NOT NULL DEFAULT 0,
+    band TEXT NOT NULL DEFAULT 'dual',
+    bridge TEXT NOT NULL DEFAULT 'bridge',
+    down_mbps REAL,
+    up_mbps REAL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    UNIQUE (org_id, name)
+);
+CREATE INDEX ix_capsman_ssids_org ON capsman_ssids(org_id);
+CREATE TABLE capsman_controllers (
+    org_id INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    driver TEXT NOT NULL DEFAULT 'auto',
+    last_sync_at REAL,
+    last_sync_status TEXT NOT NULL DEFAULT '',
+    last_sync_summary TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (org_id, device)
+);
+CREATE TABLE capsman_blocked_macs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    mac TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    blocked_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    UNIQUE (org_id, mac)
+);
+CREATE INDEX ix_capsman_blocked_org ON capsman_blocked_macs(org_id);
+CREATE TABLE capsman_ssids_device_migration (junk TEXT);
+""")
+old_db.execute("INSERT INTO capsman_ssids (org_id, name, ssid, purpose, "
+               "vlan_id, security_mode, passphrase, client_isolation, band, "
+               "bridge, down_mbps, up_mbps, enabled, updated_at) VALUES "
+               "(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (50, "legacy-staff", "Legacy Staff", "staff", 30, "wpa2-psk",
+                "legacy-pass-2026", 0, "dual", "bridge", None, None, 1,
+                1700000000.0))
+old_db.execute("INSERT INTO capsman_blocked_macs "
+               "(org_id, mac, reason, blocked_by, created_at) "
+               "VALUES (?,?,?,?,?)",
+               (50, "AA:BB:CC:DD:EE:77", "old block", "admin", 1700000000.0))
+old_db.execute("INSERT INTO capsman_controllers (org_id, device, driver) "
+               "VALUES (?,?,?)", (50, "R1", "legacy"))
+old_db.commit()
+old_db.close()
+
+migrated = C.CapsmanStore(legacy_path)
+legacy_rows = migrated.list_ssids(50)
+legacy_blocks = migrated.list_blocked_macs(50)
+check("migration keeps old rows with device='' and their secrets intact",
+      len(legacy_rows) == 1 and legacy_rows[0]["device"] == ""
+      and legacy_rows[0]["passphrase"] == "legacy-pass-2026"
+      and len(legacy_blocks) == 1 and legacy_blocks[0]["device"] == ""
+      and migrated.get_controller(50, "R1")["driver"] == "legacy")
+check("a stale migration temp table is discarded rather than reused",
+      migrated.db.execute(
+          "SELECT name FROM sqlite_master "
+          "WHERE name='capsman_ssids_device_migration'").fetchone() is None
+      and len(migrated.list_ssids(50)) == 1)
+m_r1 = migrated.upsert_ssid(50, {"name": "staff", "device": "R1",
+                                 "ssid": "R1 Staff", "purpose": "staff",
+                                 "vlan_id": 11,
+                                 "passphrase": "r1-pass-2026"})
+m_r2 = migrated.upsert_ssid(50, {"name": "staff", "device": "R2",
+                                 "ssid": "R2 Staff", "purpose": "staff",
+                                 "vlan_id": 22,
+                                 "passphrase": "r2-pass-2026"})
+m_mac1 = migrated.block_mac(50, "AA:BB:CC:00:00:11", device="R1")
+m_mac2 = migrated.block_mac(50, "AA:BB:CC:00:00:11", device="R2")
+check("after migration, two routers can reuse a profile name and a MAC",
+      len({m_r1["id"], m_r2["id"], legacy_rows[0]["id"]}) == 3
+      and len({m_mac1["id"], m_mac2["id"], legacy_blocks[0]["id"]}) == 3
+      and [r["device"] for r in migrated.list_ssids(50, device="R1")]
+      == ["R1"])
+duplicate = False
+try:
+    migrated.db.execute(
+        "INSERT INTO capsman_ssids (org_id, device, name, ssid, purpose, "
+        "vlan_id, security_mode, passphrase, client_isolation, band, bridge, "
+        "down_mbps, up_mbps, enabled, updated_at) VALUES "
+        "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (50, "R1", "staff", "Duplicate", "staff", 11, "wpa2-psk",
+         "dupe-pass-2026", 0, "dual", "bridge", None, None, 1, 1700000000.0))
+except sqlite3.IntegrityError:
+    duplicate = True
+finally:
+    migrated.db.rollback()
+check("the unique key now includes the device, not just the org", duplicate)
+
+override = migrated.upsert_ssid(50, {
+    "name": "legacy-staff", "device": "R9",
+    "ssid": "R9 Overrides Legacy", "purpose": "staff", "vlan_id": 31,
+    "passphrase": "r9-override-2026"})
+m_mac9 = migrated.block_mac(50, "AA:BB:CC:00:00:19", device="R9")
+legacy_sync_state = clone(WIFI_EMPTY)
+C.sync_controller(50, migrated, types.SimpleNamespace(name="R9"),
+                  connect_fn=lambda one: Pusher(
+                      one, FakeApi(legacy_sync_state), dry_run=False))
+merged_ssids = {r["name"]: r["ssid"]
+                for r in legacy_sync_state.get(W_CFG, [])
+                if str(r.get("comment", "")).startswith(C.TAG + "cfg:")}
+merged_acl = {r["mac-address"]
+              for r in legacy_sync_state.get(W_ACL, [])}
+check("one device-specific row does not hide the rest of the legacy rows",
+      merged_ssids.get("mm-cfg-legacy-staff") == "R9 Overrides Legacy"
+      and "AA:BB:CC:DD:EE:77" in merged_acl
+      and "AA:BB:CC:00:00:19" in merged_acl)
+migrated.close()
+
+reopened = C.CapsmanStore(legacy_path)
+check("reopening a migrated database is a no-op",
+      len(reopened.list_ssids(50)) == 4
+      and len(reopened.list_blocked_macs(50)) == 4
+      and reopened.get_controller(50, "R1")["driver"] == "legacy")
+reopened.close()
+
+partial_path = os.path.join(TMP, "half-migrated-capsman.db")
+half = sqlite3.connect(partial_path)
+half.executescript("""
+CREATE TABLE capsman_ssids (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL,
+    ssid TEXT NOT NULL,
+    purpose TEXT NOT NULL,
+    vlan_id INTEGER,
+    security_mode TEXT NOT NULL DEFAULT 'wpa2-psk',
+    passphrase TEXT NOT NULL DEFAULT '',
+    client_isolation INTEGER NOT NULL DEFAULT 0,
+    band TEXT NOT NULL DEFAULT 'dual',
+    bridge TEXT NOT NULL DEFAULT 'bridge',
+    down_mbps REAL,
+    up_mbps REAL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    UNIQUE (org_id, name)
+);
+CREATE TABLE capsman_controllers (
+    org_id INTEGER NOT NULL,
+    device TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    driver TEXT NOT NULL DEFAULT 'auto',
+    last_sync_at REAL,
+    last_sync_status TEXT NOT NULL DEFAULT '',
+    last_sync_summary TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (org_id, device)
+);
+CREATE TABLE capsman_blocked_macs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id INTEGER NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
+    mac TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    blocked_by TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    UNIQUE (org_id, mac)
+);
+""")
+half.execute("INSERT INTO capsman_ssids (org_id, device, name, ssid, "
+             "purpose, vlan_id, security_mode, passphrase, client_isolation, "
+             "band, bridge, enabled, updated_at) VALUES "
+             "(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             (60, "", "half", "Half Legacy", "guest", 12, "wpa2-psk",
+              "half-pass-2026", 1, "dual", "bridge", 1, 1700000000.0))
+half.execute("INSERT INTO capsman_ssids (org_id, device, name, ssid, "
+             "purpose, vlan_id, security_mode, passphrase, client_isolation, "
+             "band, bridge, enabled, updated_at) VALUES "
+             "(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             (60, "R1", "half-r1", "Half R1 Legacy", "staff", 13,
+              "wpa2-psk", "half-r1-legacy-2026", 0, "dual", "bridge", 1,
+              1700000000.0))
+half.execute("INSERT INTO capsman_blocked_macs "
+             "(org_id, device, mac, reason, blocked_by, created_at) "
+             "VALUES (?,?,?,?,?,?)",
+             (60, "R2", "AA:BB:CC:00:00:88", "half block", "admin",
+              1700000000.0))
+half.commit()
+half.close()
+
+partial = C.CapsmanStore(partial_path)
+check("a half-migrated rebuild preserves non-empty device values",
+      [r["name"] for r in partial.list_ssids(60, device="")] == ["half"]
+      and [r["name"] for r in partial.list_ssids(60, device="R1")]
+      == ["half-r1"]
+      and [r["mac"] for r in partial.list_blocked_macs(60, device="R2")]
+      == ["AA:BB:CC:00:00:88"])
+p1 = partial.upsert_ssid(60, {"name": "half", "device": "R1",
+                              "ssid": "Half R1", "purpose": "guest",
+                              "vlan_id": 12,
+                              "passphrase": "half-r1-2026"})
+p2 = partial.upsert_ssid(60, {"name": "half", "device": "R2",
+                              "ssid": "Half R2", "purpose": "guest",
+                              "vlan_id": 13,
+                              "passphrase": "half-r2-2026"})
+check("a half-migrated table with a device column but the old UNIQUE key "
+      "is rebuilt too",
+      p1["id"] != p2["id"]
+      and len(partial.list_ssids(60)) == 4
+      and partial.list_ssids(60, device="")[0]["ssid"] == "Half Legacy")
+partial.close()
+dev_store.close()
+
 store.close()
 fleet_store.close()
 print()

@@ -575,6 +575,117 @@ check("eight simultaneous lead writes all land, none raise 'database "
       "is locked'", not errors
       and len(store.list_leads(1, portal_id=csv_portal["id"])) == 10)
 
+print("\nPer-device isolation: two routers, one organisation, no crosstalk")
+
+dev_org = 900
+r1_portal = store.upsert_portal(
+    dev_org, dict(BASE, slug="dev-r1-guest", device="R1",
+                  brand_name="R1 Guest"))
+r2_portal = store.upsert_portal(
+    dev_org, dict(BASE, slug="dev-r2-guest", device="R2",
+                  brand_name="R2 Guest"))
+default_dev_portal = store.upsert_portal(
+    dev_org, dict(BASE, slug="dev-default-guest", device="",
+                  brand_name="Default Guest"))
+check("each device owns its own portal inside the same organisation",
+      [p["id"] for p in store.list_portals(dev_org, device="R1")]
+      == [r1_portal["id"]]
+      and [p["id"] for p in store.list_portals(dev_org, device="R2")]
+      == [r2_portal["id"]]
+      and len(store.list_portals(dev_org)) == 3)
+check("exact_device never falls back to another router or the default",
+      store.get_portal(dev_org, device="R1", exact_device=True)["id"]
+      == r1_portal["id"]
+      and store.get_portal(dev_org, device="R2", exact_device=True)["id"]
+      == r2_portal["id"]
+      and store.get_portal(dev_org, device="R3", exact_device=True) is None
+      and store.get_portal(dev_org, portal_id=r2_portal["id"], device="R1",
+                           exact_device=True)["id"] == r1_portal["id"])
+check("the legacy device lookup still falls back to the default portal",
+      store.get_portal(dev_org, device="R3")["id"]
+      == default_dev_portal["id"])
+
+sparse_org = 901
+store.upsert_portal(sparse_org, dict(BASE, slug="sparse-default-guest",
+                                    device="", brand_name="Default Guest"))
+store.upsert_portal(sparse_org, dict(BASE, slug="sparse-r1-guest",
+                                    device="R1", brand_name="R1 Guest"))
+check("exact_device returns None when only a default and another router "
+      "have portals",
+      store.get_portal(sparse_org, device="R2", exact_device=True) is None
+      and store.get_portal(sparse_org, device="R2") is not None)
+check("exact_device with no router name never falls back to a portal id "
+      "or the default",
+      store.get_portal(dev_org, device=None, exact_device=True) is None
+      and store.get_portal(dev_org, device="", exact_device=True) is None
+      and store.get_portal(dev_org, device="   ", exact_device=True) is None
+      and store.get_portal(dev_org, portal_id=r2_portal["id"],
+                           exact_device=True) is None)
+check("device filters normalise names the same way portal writes do",
+      [p["id"] for p in store.list_portals(dev_org, device=" R1 ")]
+      == [r1_portal["id"]]
+      and store.get_portal(dev_org, device=" R2 ", exact_device=True)["id"]
+      == r2_portal["id"]
+      and refuses(store.list_portals, dev_org, device="bad/router")[0])
+
+r1_lead = store.record_lead(r1_portal, name="R1 Lead",
+                            email="r1@dev.test", phone="1",
+                            marketing_optin=True)
+r2_lead = store.record_lead(r2_portal, name="R2 Lead",
+                            email="r2@dev.test", phone="1")
+check("leads and lead searches are scoped to the selected device",
+      [lead["id"] for lead in store.list_leads(dev_org, device="R1")]
+      == [r1_lead["id"]]
+      and [lead["id"] for lead in store.list_leads(dev_org, device="R2")]
+      == [r2_lead["id"]]
+      and store.list_leads(dev_org, device="R1", search="r2@") == []
+      and len(store.list_leads(dev_org)) == 2)
+s1 = store.lead_stats(dev_org, device="R1")
+s2 = store.lead_stats(dev_org, device="R2")
+sall = store.lead_stats(dev_org)
+check("lead stats count only that router's leads and opt-ins",
+      s1["total"] == 1 and s1["optin_count"] == 1
+      and s2["total"] == 1 and s2["optin_count"] == 0
+      and sall["total"] == 2 and sall["optin_count"] == 1)
+check("lead stats can also be narrowed by portal",
+      store.lead_stats(dev_org, portal_id=r2_portal["id"])["total"] == 1)
+csv1 = list(csv.reader(io.StringIO(
+    store.export_leads_csv(dev_org, device="R1"))))
+csv2 = list(csv.reader(io.StringIO(
+    store.export_leads_csv(dev_org, device="R2"))))
+check("CSV export contains only the selected router's leads",
+      len(csv1) == 2 and csv1[1][4] == "R1 Lead"
+      and len(csv2) == 2 and csv2[1][4] == "R2 Lead")
+
+stale_org = 902
+stale_portal = store.upsert_portal(
+    stale_org, dict(BASE, slug="stale-r1-guest", device="R1",
+                    brand_name="Stale R1 Guest"))
+stale_lead = store.record_lead(stale_portal, name="Stale Lead",
+                               email="stale@dev.test", phone="1")
+store.db.execute("UPDATE guest_leads SET device='' WHERE id=?",
+                 (stale_lead["id"],))
+store.db.commit()
+check("a lead with a stale device column still follows its portal",
+      [lead["id"] for lead in store.list_leads(stale_org, device="R1")]
+      == [stale_lead["id"]]
+      and store.lead_stats(stale_org, device="R1")["total"] == 1)
+
+moved_org = 903
+moved_portal = store.upsert_portal(
+    moved_org, dict(BASE, slug="moved-guest", device="R1",
+                    brand_name="Moved Guest"))
+moved_lead = store.record_lead(moved_portal, name="Moved Lead",
+                               email="moved@dev.test", phone="1")
+store.upsert_portal(moved_org, {"id": moved_portal["id"], "device": "R2"})
+check("moving a portal to another router moves its leads with it",
+      store.get_portal(moved_org, device="R2", exact_device=True)["id"]
+      == moved_portal["id"]
+      and store.get_portal(moved_org, device="R1", exact_device=True) is None
+      and [lead["id"] for lead in store.list_leads(moved_org, device="R2")]
+      == [moved_lead["id"]]
+      and store.list_leads(moved_org, device="R1") == [])
+
 store.close()
 print("\n" + ("ALL PASS" if not FAILS else f"{len(FAILS)} FAILURE(S): " + "; ".join(FAILS)))
 sys.exit(1 if FAILS else 0)

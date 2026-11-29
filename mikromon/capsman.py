@@ -77,6 +77,7 @@ _ARP = ("ip", "arp")
 _SEC_PATHS = (W_SEC, L_SEC)
 
 DEFAULTS = {
+    "device": "",
     "ssid": "",
     "purpose": "guest",
     "vlan_id": None,
@@ -90,14 +91,17 @@ DEFAULTS = {
     "enabled": 1,
 }
 
-_SSID_FIELDS = ("org_id", "name", "ssid", "purpose", "vlan_id",
+_SSID_FIELDS = ("org_id", "device", "name", "ssid", "purpose", "vlan_id",
                 "security_mode", "passphrase", "client_isolation", "band",
                 "bridge", "down_mbps", "up_mbps", "enabled")
 
-_SCHEMA = """
-CREATE TABLE IF NOT EXISTS capsman_ssids (
+# One definition per table, shared by fresh databases and the old-schema
+# migration below: the two must never drift apart.
+_SSID_TABLE = """
+CREATE TABLE IF NOT EXISTS {table} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
     name TEXT NOT NULL,
     ssid TEXT NOT NULL,
     purpose TEXT NOT NULL,
@@ -111,31 +115,58 @@ CREATE TABLE IF NOT EXISTS capsman_ssids (
     up_mbps REAL,
     enabled INTEGER NOT NULL DEFAULT 1,
     updated_at REAL NOT NULL,
-    UNIQUE (org_id, name)
+    UNIQUE (org_id, device, name)
 );
-CREATE INDEX IF NOT EXISTS ix_capsman_ssids_org ON capsman_ssids(org_id);
-CREATE TABLE IF NOT EXISTS capsman_controllers (
-    org_id INTEGER NOT NULL,
-    device TEXT NOT NULL,
-    enabled INTEGER NOT NULL DEFAULT 1,
-    driver TEXT NOT NULL DEFAULT 'auto',
-    last_sync_at REAL,
-    last_sync_status TEXT NOT NULL DEFAULT '',
-    last_sync_summary TEXT NOT NULL DEFAULT '',
-    PRIMARY KEY (org_id, device)
-);
-CREATE TABLE IF NOT EXISTS capsman_blocked_macs (
+"""
+_BLOCKED_TABLE = """
+CREATE TABLE IF NOT EXISTS {table} (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     org_id INTEGER NOT NULL,
+    device TEXT NOT NULL DEFAULT '',
     mac TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     blocked_by TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
-    UNIQUE (org_id, mac)
+    UNIQUE (org_id, device, mac)
 );
-CREATE INDEX IF NOT EXISTS ix_capsman_blocked_org
-    ON capsman_blocked_macs(org_id);
 """
+_SCHEMA = (
+    _SSID_TABLE.format(table="capsman_ssids") +
+    """CREATE TABLE IF NOT EXISTS capsman_controllers (
+        org_id INTEGER NOT NULL,
+        device TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        driver TEXT NOT NULL DEFAULT 'auto',
+        last_sync_at REAL,
+        last_sync_status TEXT NOT NULL DEFAULT '',
+        last_sync_summary TEXT NOT NULL DEFAULT '',
+        PRIMARY KEY (org_id, device)
+    );
+    """ +
+    _BLOCKED_TABLE.format(table="capsman_blocked_macs")
+)
+
+_SSID_COLUMNS = ("id",) + _SSID_FIELDS + ("updated_at",)
+_BLOCKED_COLUMNS = ("id", "org_id", "device", "mac", "reason", "blocked_by",
+                    "created_at")
+
+_INDEXES = (
+    "CREATE INDEX IF NOT EXISTS ix_capsman_ssids_org "
+    "ON capsman_ssids(org_id)",
+    "CREATE INDEX IF NOT EXISTS ix_capsman_ssids_org_dev "
+    "ON capsman_ssids(org_id, device)",
+    "CREATE INDEX IF NOT EXISTS ix_capsman_blocked_org "
+    "ON capsman_blocked_macs(org_id)",
+    "CREATE INDEX IF NOT EXISTS ix_capsman_blocked_org_dev "
+    "ON capsman_blocked_macs(org_id, device)",
+)
+_INDEX_NAMES = ("ix_capsman_ssids_org", "ix_capsman_ssids_org_dev",
+                "ix_capsman_blocked_org", "ix_capsman_blocked_org_dev")
+_UNIQUE_KEYS = {
+    "capsman_ssids": "UNIQUE(org_id,device,name)",
+    "capsman_blocked_macs": "UNIQUE(org_id,device,mac)",
+}
+_MIGRATION_LOCK = threading.Lock()
 
 
 class CapsmanError(ValueError):
@@ -154,6 +185,14 @@ def _text(value, field, limit) -> str:
     if len(out) > limit:
         raise CapsmanError(f"{field} is too long (maximum {limit} characters).")
     return out
+
+
+def _device_name(value) -> str:
+    """One place to validate router names coming from forms or the config."""
+    dev = _text(value, "device", 64)
+    if dev and not _DEVICE.match(dev):
+        raise CapsmanError("device must be a router name like 'R1'.")
+    return dev
 
 
 def _safe_summary(text) -> str:
@@ -275,6 +314,7 @@ def _validate_ssid(values: dict) -> dict:
     out.update({k: values[k] for k in _SSID_FIELDS if k in values})
     out["org_id"] = _number(out["org_id"], "org_id", 1, 2_000_000_000,
                              integer=True)
+    out["device"] = _device_name(out["device"])
     out["name"] = _slug(out.get("name"))
     out["ssid"] = _text(out["ssid"], "ssid", 32)
     if not out["ssid"]:
@@ -330,6 +370,77 @@ class CapsmanStore:
         self.db.execute("PRAGMA busy_timeout=5000")
         self.db.executescript(_SCHEMA)
         self.db.commit()
+        self._migrate_device_columns()
+
+    def _needs_migration(self, table) -> bool:
+        has_device = any(row[1] == "device" for row in self.db.execute(
+            f"PRAGMA table_info({table})"))
+        if not has_device:
+            return True
+        ddl = self.db.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (table,)).fetchone()
+        if ddl is None:
+            return False
+        # A hand-added column is not enough: the old UNIQUE key must go too.
+        compact = re.sub(r"\s+", "", str(ddl[0] or "")).replace('"', '')
+        return _UNIQUE_KEYS[table] not in compact
+
+    def _copy_table_with_device(self, source, ddl, columns) -> None:
+        """Rebuild a table under a new name, backfilling device with ''."""
+        tmp = source + "_device_migration"
+        self.db.execute(f"DROP TABLE IF EXISTS {tmp}")
+        self.db.execute(ddl.format(table=tmp))
+        source_cols = {row[1] for row in self.db.execute(
+            f"PRAGMA table_info({source})")}
+        targets = ", ".join(f'"{c}"' for c in columns)
+        # Only a genuinely old table needs the device backfill. A half-
+        # migrated table already has per-router values that must be kept.
+        copied = ", ".join(f'"{c}"' if c in source_cols else "''"
+                           for c in columns)
+        self.db.execute(f"INSERT INTO {tmp} ({targets}) "
+                        f"SELECT {copied} FROM {source}")
+        self.db.execute(f"DROP TABLE {source}")
+        self.db.execute(f"ALTER TABLE {tmp} RENAME TO {source}")
+
+    def _missing_indexes(self) -> list[str]:
+        present = {row[0] for row in self.db.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'")}
+        return [sql for sql, name in zip(_INDEXES, _INDEX_NAMES)
+                if name not in present]
+
+    def _migrate_device_columns(self) -> None:
+        """Old databases gain device keys without losing a single row.
+
+        SQLite cannot change a UNIQUE constraint in place, so each table is
+        rebuilt. BEGIN IMMEDIATE (plus a process-wide lock) keeps concurrent
+        first requests from racing on the same temporary table; a reopened,
+        fully migrated database takes no write path at all.
+        """
+        if not (self._needs_migration("capsman_ssids") or
+                self._needs_migration("capsman_blocked_macs") or
+                self._missing_indexes()):
+            return
+        with _MIGRATION_LOCK, self._lock, self.db:
+            self.db.execute("BEGIN IMMEDIATE")
+            # Re-check under the lock: another request may have migrated the
+            # same file between the cheap test above and this transaction.
+            need_ssids = self._needs_migration("capsman_ssids")
+            need_blocks = self._needs_migration("capsman_blocked_macs")
+            missing = self._missing_indexes()
+            if not (need_ssids or need_blocks or missing):
+                return
+            if need_ssids:
+                self._copy_table_with_device(
+                    "capsman_ssids", _SSID_TABLE, _SSID_COLUMNS)
+            if need_blocks:
+                self._copy_table_with_device(
+                    "capsman_blocked_macs", _BLOCKED_TABLE,
+                    _BLOCKED_COLUMNS)
+            # An old table has no `device` column until it is rebuilt, so
+            # its indexes can only be created afterwards.
+            for sql in (_INDEXES if (need_ssids or need_blocks) else missing):
+                self.db.execute(sql)
 
     def close(self) -> None:
         with self._lock:
@@ -342,10 +453,15 @@ class CapsmanStore:
         out["passphrase"] = vault.unseal(out.get("passphrase", ""), self._dir)
         return out
 
-    def upsert_ssid(self, org_id, data) -> dict:
-        """Create or update an SSID. Bad data raises CapsmanError."""
+    def upsert_ssid(self, org_id, data, *, device=None) -> dict:
+        """Create or update one router's SSID. Bad data raises CapsmanError."""
         given = {k: v for k, v in dict(data or {}).items() if k != "org_id"}
         given["org_id"] = org_id
+        supplied = device is not None or "device" in given
+        raw_device = device if device is not None else given.get("device", "")
+        dev = _device_name(raw_device)
+        if supplied:
+            given["device"] = dev
         with self._lock:
             ssid_id = given.get("id")
             existing = None
@@ -356,14 +472,17 @@ class CapsmanStore:
                 if existing is None:
                     raise CapsmanError("That SSID does not belong to this "
                                        "organisation.")
+                if supplied and existing["device"] != dev:
+                    raise CapsmanError("That SSID does not belong to this "
+                                       "device.")
             elif given.get("name"):
                 try:
                     wanted = _slug(given["name"])
                 except CapsmanError:
                     wanted = ""
                 found = self.db.execute(
-                    "SELECT * FROM capsman_ssids WHERE org_id=? AND name=?",
-                    (org_id, wanted)).fetchone()
+                    "SELECT * FROM capsman_ssids WHERE org_id=? AND "
+                    "device=? AND name=?", (org_id, dev, wanted)).fetchone()
                 existing = found
             if existing is not None:
                 # RouterOS rows are keyed on this name. Renaming would strand
@@ -407,28 +526,32 @@ class CapsmanStore:
                 "SELECT * FROM capsman_ssids WHERE id=? AND org_id=?",
                 (new_id, org_id)).fetchone())
 
-    def list_ssids(self, org_id) -> list[dict]:
+    def list_ssids(self, org_id, *, device=None) -> list[dict]:
+        sql = "SELECT * FROM capsman_ssids WHERE org_id=?"
+        args = [org_id]
+        if device is not None:
+            sql += " AND device=?"
+            args.append(_device_name(device))
+        sql += (" ORDER BY CASE purpose WHEN 'staff' THEN 0 "
+                "WHEN 'guest' THEN 1 ELSE 2 END, id")
         with self._lock:
-            rows = self.db.execute(
-                "SELECT * FROM capsman_ssids WHERE org_id=? "
-                "ORDER BY CASE purpose WHEN 'staff' THEN 0 "
-                "WHEN 'guest' THEN 1 ELSE 2 END, id",
-                (org_id,)).fetchall()
+            rows = self.db.execute(sql, args).fetchall()
             return [self._ssid_row(r) for r in rows]
 
-    def delete_ssid(self, org_id, ssid_id) -> bool:
+    def delete_ssid(self, org_id, ssid_id, *, device=None) -> bool:
+        sql = "DELETE FROM capsman_ssids WHERE id=? AND org_id=?"
+        args = [ssid_id, org_id]
+        if device is not None:
+            sql += " AND device=?"
+            args.append(_device_name(device))
         with self._lock:
-            cur = self.db.execute(
-                "DELETE FROM capsman_ssids WHERE id=? AND org_id=?",
-                (ssid_id, org_id))
+            cur = self.db.execute(sql, args)
             self.db.commit()
             return cur.rowcount > 0
 
     def set_controller(self, org_id, device, *, enabled=True,
                        driver="auto") -> dict:
-        device = _text(device, "device", 64)
-        if not _DEVICE.match(device):
-            raise CapsmanError("device must be a router name like 'R1'.")
+        device = _device_name(device)
         if driver not in _DRIVERS:
             raise CapsmanError("driver must be auto, wifi or legacy.")
         flag = _flag(enabled)
@@ -450,6 +573,14 @@ class CapsmanStore:
                 "SELECT * FROM capsman_controllers WHERE org_id=? "
                 "ORDER BY device", (org_id,)).fetchall()]
 
+    def get_controller(self, org_id, device) -> dict | None:
+        """The controller row for one router, or None if it has none."""
+        with self._lock:
+            row = self.db.execute(
+                "SELECT * FROM capsman_controllers "
+                "WHERE org_id=? AND device=?", (org_id, device)).fetchone()
+            return dict(row) if row is not None else None
+
     def record_sync(self, org_id, device, status, summary):
         if status not in _STATUSES:
             raise CapsmanError("Unknown controller sync status.")
@@ -467,46 +598,57 @@ class CapsmanStore:
                 "SELECT * FROM capsman_controllers "
                 "WHERE org_id=? AND device=?", (org_id, device)).fetchone())
 
-    def block_mac(self, org_id, mac, *, reason="", blocked_by="") -> dict:
+    def block_mac(self, org_id, mac, *, device="", reason="",
+                  blocked_by="") -> dict:
+        dev = _device_name(device)
         mac = _mac(mac)
         reason = _text(reason, "reason", 500)
         blocked_by = _text(blocked_by, "blocked_by", 120)
         with self._lock:
             existing = self.db.execute(
                 "SELECT id, created_at FROM capsman_blocked_macs "
-                "WHERE org_id=? AND mac=?", (org_id, mac)).fetchone()
+                "WHERE org_id=? AND device=? AND mac=?",
+                (org_id, dev, mac)).fetchone()
             if existing is not None:
                 self.db.execute(
                     "UPDATE capsman_blocked_macs SET reason=?, blocked_by=? "
-                    "WHERE id=? AND org_id=?",
-                    (reason, blocked_by, existing["id"], org_id))
+                    "WHERE id=? AND org_id=? AND device=?",
+                    (reason, blocked_by, existing["id"], org_id, dev))
                 new_id = existing["id"]
             else:
                 cur = self.db.execute(
                     "INSERT INTO capsman_blocked_macs "
-                    "(org_id, mac, reason, blocked_by, created_at) "
-                    "VALUES (?,?,?,?,?)",
-                    (org_id, mac, reason, blocked_by, time.time()))
+                    "(org_id, device, mac, reason, blocked_by, created_at) "
+                    "VALUES (?,?,?,?,?,?)",
+                    (org_id, dev, mac, reason, blocked_by, time.time()))
                 new_id = cur.lastrowid
             self.db.commit()
             return dict(self.db.execute(
                 "SELECT * FROM capsman_blocked_macs "
                 "WHERE id=? AND org_id=?", (new_id, org_id)).fetchone())
 
-    def unblock_mac(self, org_id, mac) -> bool:
+    def unblock_mac(self, org_id, mac, *, device="") -> bool:
+        # Legacy callers pass no device: they must only clear the org-wide
+        # bucket, never somebody else's per-router block.
+        dev = _device_name(device)
         mac = _mac(mac)
         with self._lock:
             cur = self.db.execute(
-                "DELETE FROM capsman_blocked_macs WHERE org_id=? AND mac=?",
-                (org_id, mac))
+                "DELETE FROM capsman_blocked_macs "
+                "WHERE org_id=? AND device=? AND mac=?",
+                (org_id, dev, mac))
             self.db.commit()
             return cur.rowcount > 0
 
-    def list_blocked_macs(self, org_id) -> list[dict]:
+    def list_blocked_macs(self, org_id, *, device=None) -> list[dict]:
+        sql = "SELECT * FROM capsman_blocked_macs WHERE org_id=?"
+        args = [org_id]
+        if device is not None:
+            sql += " AND device=?"
+            args.append(_device_name(device))
+        sql += " ORDER BY created_at DESC, id DESC"
         with self._lock:
-            return [dict(r) for r in self.db.execute(
-                "SELECT * FROM capsman_blocked_macs WHERE org_id=? "
-                "ORDER BY created_at DESC, id DESC", (org_id,)).fetchall()]
+            return [dict(r) for r in self.db.execute(sql, args).fetchall()]
 
 
 # ---------------------------------------------------------------------------
@@ -1091,6 +1233,132 @@ def _looks_offline(exc) -> bool:
                 "connection refused", "connection failed", "not connected")))
 
 
+def _cfg_name(cfg) -> str:
+    if isinstance(cfg, dict):
+        return str(cfg.get("name", "") or "")
+    return str(getattr(cfg, "name", "") or "")
+
+
+def _merge_device_rows(own, legacy, key) -> list[dict]:
+    """Merge legacy rows with a router's overrides, without duplicates."""
+    chosen = {key(row): row for row in legacy}
+    chosen.update({key(row): row for row in own})
+    out, seen = [], set()
+    for row in list(legacy) + list(own):
+        ident = key(row)
+        if ident not in seen:
+            seen.add(ident)
+            out.append(chosen[ident])
+    return out
+
+
+def _device_state(caps_store, org_id, device) -> tuple[list[dict], list[dict]]:
+    """One router's desired state, with legacy org-level rows as a base.
+
+    Device rows override legacy rows with the same profile name / MAC, but
+    they never hide the rest of the legacy state. Otherwise adding one new
+    block to R1 would silently unblock every legacy rogue client on R1.
+    """
+    ssids = _merge_device_rows(
+        caps_store.list_ssids(org_id, device=device),
+        caps_store.list_ssids(org_id, device=""),
+        lambda row: row["name"])
+    blocked = _merge_device_rows(
+        caps_store.list_blocked_macs(org_id, device=device),
+        caps_store.list_blocked_macs(org_id, device=""),
+        lambda row: row["mac"])
+    return ssids, blocked
+
+
+def _sync_one(org_id, caps_store, cfg, controller, ssids, blocked, *,
+              connect_fn, user="", audit=None) -> dict:
+    """Push one router and persist the outcome for both sync entrypoints."""
+    device = str(controller["device"]) if controller is not None \
+        else _cfg_name(cfg)
+    status, changes, summary, error = "error", 0, "", ""
+    if cfg is None:
+        summary = error = f"no device config for {device}"
+    else:
+        api = None
+        try:
+            resource = connect_fn(cfg)
+            if hasattr(resource, "apply") and hasattr(resource, "api"):
+                api = resource.api
+                # A preview pusher from a caller still means "publish";
+                # silently applying nothing would be a false OK.
+                pusher = (Pusher(cfg, api, dry_run=False,
+                                 audit=audit, user=user)
+                          if getattr(resource, "dry_run", True)
+                          else resource)
+            else:
+                api = resource
+                if hasattr(api, "connect"):
+                    api.connect()
+                pusher = Pusher(cfg, api, dry_run=False,
+                                audit=audit, user=user)
+            driver = (controller or {}).get("driver", "auto") or "auto"
+            plan = build_sync_plan(pusher, cfg, ssids, blocked,
+                                   driver_pref=driver)
+            if plan.empty:
+                status = "unchanged"
+                summary = plan.summary or "no changes"
+            else:
+                outcome = pusher.apply(plan, feature="capsman")
+                status = "ok"
+                changes = int(outcome.get(
+                    "applied", outcome.get("changes", len(plan.ops))))
+                summary = plan.summary
+        except Exception as exc:  # noqa: BLE001 - one site must not stop
+            status = "offline" if _looks_offline(exc) else "error"
+            error = str(exc)
+            summary = _safe_summary(f"sync failed: {exc}")
+            log.info("capsman: %s sync failed: %s", device, exc)
+        finally:
+            if api is not None and hasattr(api, "close"):
+                try:
+                    api.close()
+                except Exception:  # noqa: BLE001 - teardown is best effort
+                    pass
+    summary = _safe_summary(summary)
+    try:
+        caps_store.record_sync(org_id, device, status, summary)
+    except Exception:  # noqa: BLE001 - status must not stop the fleet
+        log.exception("capsman: could not record sync status for %s", device)
+    return {"device": device, "status": status, "changes": changes,
+            "summary": summary, "error": error}
+
+
+def sync_controller(org_id, caps_store, cfg, *, connect_fn, user="",
+                    audit=None) -> dict:
+    """Publish only ``cfg.name``'s SSIDs and blocked MACs to that router.
+
+    The caller must supply a config already checked to belong to ``org_id``
+    (the web layer does that through its org-scoped device lookup). The
+    controller row is created on demand so the attempt is recorded even for
+    a router that has never been synced before.
+    """
+    device = _device_name(_cfg_name(cfg))
+    if not device:
+        raise CapsmanError("A device config needs a router name.")
+    controller = caps_store.get_controller(org_id, device)
+    if controller is not None and not _flag(controller.get("enabled", 1)):
+        summary = "controller is disabled; single-device sync skipped"
+        result = {"device": device, "status": "error", "changes": 0,
+                  "summary": summary, "error": summary}
+        try:
+            caps_store.record_sync(org_id, device, "error", summary)
+        except Exception:  # noqa: BLE001 - status must not stop the caller
+            log.exception("capsman: could not record paused sync for %s",
+                          device)
+        return result
+    if controller is None:
+        caps_store.set_controller(org_id, device, enabled=True, driver="auto")
+        controller = caps_store.get_controller(org_id, device)
+    ssids, blocked = _device_state(caps_store, org_id, device)
+    return _sync_one(org_id, caps_store, cfg, controller, ssids, blocked,
+                     connect_fn=connect_fn, user=user, audit=audit)
+
+
 def sync_all_controllers(org_id, caps_store, device_configs: list, *,
                          connect_fn, user="", audit=None) -> list[dict]:
     """Publish one org's state to every enabled controller.
@@ -1101,14 +1369,9 @@ def sync_all_controllers(org_id, caps_store, device_configs: list, *,
     always has device, status, changes, summary and error, and every attempt
     is written back to the controller row.
     """
-    ssids = caps_store.list_ssids(org_id)
-    blocked = caps_store.list_blocked_macs(org_id)
     by_name = {}
     for source in device_configs or []:
-        if isinstance(source, dict):
-            name = str(source.get("name", ""))
-        else:
-            name = str(getattr(source, "name", ""))
+        name = _cfg_name(source)
         if name:
             by_name[name] = source
 
@@ -1118,62 +1381,10 @@ def sync_all_controllers(org_id, caps_store, device_configs: list, *,
             continue
         device = str(controller["device"])
         cfg = by_name.get(device)
-        api = None
-        changes = 0
-        if cfg is None:
-            status = "error"
-            summary = f"no device config for {device}"
-            error = summary
-        else:
-            status, summary, error = "error", "", ""
-            try:
-                resource = connect_fn(cfg)
-                if hasattr(resource, "apply") and hasattr(resource, "api"):
-                    api = resource.api
-                    # A preview pusher from a caller still means "publish the
-                    # fleet"; silently applying nothing would be a false OK.
-                    pusher = (Pusher(cfg, api, dry_run=False,
-                                     audit=audit, user=user)
-                              if getattr(resource, "dry_run", True)
-                              else resource)
-                else:
-                    api = resource
-                    if hasattr(api, "connect"):
-                        api.connect()
-                    pusher = Pusher(cfg, api, dry_run=False,
-                                    audit=audit, user=user)
-                plan = build_sync_plan(pusher, cfg, ssids, blocked,
-                                       driver_pref=controller.get("driver",
-                                                                  "auto"))
-                if plan.empty:
-                    status = "unchanged"
-                    summary = plan.summary or "no changes"
-                else:
-                    outcome = pusher.apply(plan, feature="capsman")
-                    status = "ok"
-                    changes = int(outcome.get(
-                        "applied", outcome.get("changes", len(plan.ops))))
-                    summary = plan.summary
-            except Exception as exc:  # noqa: BLE001 - one site must not stop
-                status = "offline" if _looks_offline(exc) else "error"
-                error = str(exc)
-                summary = _safe_summary(f"sync failed: {exc}")
-                log.info("capsman: %s sync failed: %s", device, exc)
-            finally:
-                if api is not None and hasattr(api, "close"):
-                    try:
-                        api.close()
-                    except Exception:  # noqa: BLE001 - teardown is best effort
-                        pass
-        summary = _safe_summary(summary)
-        try:
-            caps_store.record_sync(org_id, device, status, summary)
-        except Exception:  # noqa: BLE001 - status must not stop the fleet
-            log.exception("capsman: could not record sync status for %s",
-                          device)
-        results.append({"device": device, "status": status,
-                        "changes": changes, "summary": summary,
-                        "error": error})
+        ssids, blocked = _device_state(caps_store, org_id, device)
+        results.append(_sync_one(org_id, caps_store, cfg, controller,
+                                 ssids, blocked, connect_fn=connect_fn,
+                                 user=user, audit=audit))
     return results
 
 
@@ -1181,5 +1392,5 @@ __all__ = [
     "TAG", "CapsmanError", "CapsmanStore", "detect_driver",
     "read_controller", "build_adopt_ap_plan", "build_sync_plan",
     "disconnect_client", "block_client_plan", "unblock_client_plan",
-    "sync_all_controllers",
+    "sync_controller", "sync_all_controllers",
 ]
