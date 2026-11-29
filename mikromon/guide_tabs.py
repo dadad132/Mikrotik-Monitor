@@ -200,42 +200,44 @@ TABS = [
      "warn": ""},
 
     {"slug": "capsman", "title": "Wi-Fi / CAPsMAN", "art": None,
-     "what": "One page for every wireless site: the routers running "
-             "CAPsMAN, their access points, the SSIDs and VLANs they "
-             "broadcast, the clients connected right now, and the MAC "
-             "addresses you have blocked.",
-     "steps": ["Add each router as a controller and choose its driver — "
-               "Auto detect works for both RouterOS 7 wifi and legacy "
-               "caps-man. Pending APs are listed; press Adopt to approve one.",
-               "Save an SSID profile for each network. Give staff and IoT "
-               "their own VLAN and passphrase; leave guest networks isolated.",
-               "Use Block on a live client to add it to the denied ACL "
-               "immediately, or Disconnect to make it authenticate again. "
-               "Unblock removes the rule from the same list.",
-               "Press <b>Sync All</b> when the profiles are right. It "
-               "publishes them and the blocked-MAC list to every enabled "
-               "controller, and records the result against each router."],
-     "warn": "Sync All writes to every enabled controller, not just the one "
-             "you are looking at. A router that is offline is skipped and "
-             "reported; the other sites still receive the change. Read the "
-             "sync result before pressing it again."},
+     "what": "The Wi-Fi tab on one router: its access points, the SSIDs and "
+             "VLANs it broadcasts, the clients connected right now, and the "
+             "MAC addresses blocked on that router.",
+     "steps": ["Open a router's Wi-Fi tab and save its controller. Auto "
+               "detect works for both RouterOS 7 wifi and legacy caps-man. "
+               "Pending APs are listed; press Adopt to approve one.",
+               "Save an SSID profile for each network on this router. Give "
+               "staff and IoT their own VLAN and passphrase; leave guest "
+               "networks isolated.",
+               "Use Block on a live client to add it to this router's denied "
+               "ACL immediately, or Disconnect to make it authenticate "
+               "again. Unblock removes the rule from the same list.",
+               "Press <b>Sync to router</b> when the profiles are right. It "
+               "publishes them and the blocked-MAC list to this router only, "
+               "and records the result on its controller row."],
+     "warn": "Sync to router writes to the router whose tab you are on, not "
+             "to the rest of the fleet. Open another router's tab to change "
+             "its Wi-Fi. A router that is offline is reported on the page; "
+             "read the sync result before pressing it again."},
 
     {"slug": "guest-wifi", "title": "Guest Wi-Fi", "art": None,
-     "what": "A branded splash page for visitors. It asks for the details "
-             "you choose, saves them as leads, then hands the guest to the "
-             "hotspot login on the router. The portal URL is public — share "
-             "it with anyone who needs guest access.",
-     "steps": ["In Portal Studio, set the brand name, headline, colours and "
-               "terms. Pick the router and hotspot interface, then set the "
-               "guest speed and session length.",
+     "what": "The Guest Wi-Fi tab on one router: a branded splash page for "
+             "its visitors. It asks for the details you choose, saves them "
+             "as leads, then hands the guest to that router's hotspot login. "
+             "The portal URL is public — share it with anyone who needs "
+             "guest access.",
+     "steps": ["Open the router's Guest Wi-Fi tab. In Portal Studio, set the "
+               "brand name, headline, colours and terms, then set the "
+               "hotspot interface, guest speed and session length.",
                "Decide which fields are required. Marketing opt-in is off "
                "unless you tick it; accepted terms are always recorded.",
                "Copy the portal URL from the preview, and put the "
                "login.html override shown there into Files → hotspot on "
-               "the router so guests are sent to your page first.",
-               "Press <b>Push to hotspot</b> to provision the user profile, "
-               "hotspot, guest account and walled garden. Leads are "
-               "searched and exported as CSV on the same page."],
+               "that router so guests are sent to your page first.",
+               "Press <b>Push to hotspot</b> to provision this router's user "
+               "profile, hotspot, guest account and walled garden. Leads "
+               "from this router are searched and exported as CSV on the "
+               "same tab."],
      "warn": "The guest password is public by design — it is printed on the "
              "splash page handoff. Do not reuse it for staff Wi-Fi. Leads "
              "are personal data: keep the opt-in and your terms accurate."},

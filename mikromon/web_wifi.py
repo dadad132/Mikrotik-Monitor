@@ -18,8 +18,7 @@ def esc(value) -> str:
     """html.escape, but store ids and signal numbers are not strings."""
     return html.escape(str(value if value is not None else ""), quote=True)
 
-_WIFI_CSS = """
-.wifi-grid{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);
+_WIFI_CSS = """.wifi-grid{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(0,1fr);
   gap:16px;align-items:start;padding:0 20px 20px}
 @media(max-width:980px){.wifi-grid{grid-template-columns:minmax(0,1fr)}}
 .wifi-grid>.box{margin:0}
@@ -52,25 +51,6 @@ def _kpi(value, label, kind=""):
             f'<div class="lbl">{esc(label)}</div></div>')
 
 
-def _device_names(devices) -> list[str]:
-    out = []
-    for item in devices or []:
-        name = item.get("name", "") if isinstance(item, dict) else str(item)
-        name = str(name or "").strip()
-        if name and name not in out:
-            out.append(name)
-    return out
-
-
-def _options(names, selected=""):
-    opts = ['<option value="">Choose a router…</option>']
-    for name in names:
-        opts.append(f'<option value="{esc(name)}"'
-                    f'{" selected" if name == selected else ""}>'
-                    f'{esc(name)}</option>')
-    return "".join(opts)
-
-
 def _hidden(name, value):
     return f'<input type="hidden" name="{esc(name)}" value="{esc(value)}">'
 
@@ -101,44 +81,91 @@ def _portal_url(base_url, slug):
     return f"{base}/portal/{esc(slug)}" if base else f"/portal/{esc(slug)}"
 
 
-def render_guest_wifi_page(user, csrf, portals, leads, stats, devices, *,
-                           base_url="", flash="", search="", error="") -> str:
-    """The owner's Guest Wi-Fi page: portal studio, KPIs and captured leads."""
+def _signal_badge(client):
+    dbm = client.get("signal_dbm")
+    try:
+        dbm = int(float(dbm))
+    except (TypeError, ValueError):
+        dbm = None
+    pct = client.get("signal_pct")
+    try:
+        pct = int(float(pct))
+    except (TypeError, ValueError):
+        pct = 100 if dbm is None else 0
+    if dbm is not None and pct == 100:
+        pct = max(0, min(100, 2 * (dbm + 100)))
+    cls = "" if pct >= 60 else "mid" if pct >= 35 else "low"
+    text = f"{dbm} dBm" if dbm is not None else f"{pct}%"
+    return f'<span class="sig {cls}">{esc(text)}</span>'
+
+
+def _device_page(user, device, title, tabbar, content) -> str:
+    """The same cockpit chrome the other per-router tabs use.
+
+    The Wi-Fi CSS is injected here rather than in the global stylesheet: only
+    these two tabs need it, and a page that loads no Wi-Fi tab pays nothing
+    for it. It is our own constant, never request data.
+    """
+    q = esc(device)
+    body = (f'<style>{_WIFI_CSS}</style>'
+            f'<div class="wrap" style="max-width:1200px">'
+            f'<h1>{q} &middot; {esc(title)}</h1>{tabbar}{content}'
+            f'<p><a href="/device?name={q}">&larr; overview</a></p></div>')
+    return _page(f"{device} · {title}", _header(user, "/dashboard") + body)
+
+
+def _live_dict(live, device):
+    if isinstance(live, dict):
+        return dict(live)
+    for view in live or []:
+        if isinstance(view, dict) and (not device or view.get("device") == device):
+            return dict(view)
+    return {}
+
+
+def render_device_guest_wifi_page(user, csrf, device, tabbar, portals, leads,
+                                  stats, *, base_url="", flash="", search="",
+                                  error="") -> str:
+    """One router's Guest Wi-Fi tab: its portal, KPIs, preview and leads."""
+    device = str(device or "")
     portals = list(portals or [])
     leads = list(leads or [])
     stats = dict(stats or {})
-    devices = _device_names(devices)
     portal = portals[0] if portals else {}
     slug = str(portal.get("slug", "") or "")
-    device = str(portal.get("device", "") or "")
     url = _portal_url(base_url, slug)
+    search = str(search or "")
+    live = bool(portal) and _checked(portal, "enabled", 1)
+
     try:
         snippet = guest_wifi.hotspot_login_html_snippet(url.replace("&amp;", "&"))
     except Exception:  # noqa: BLE001 - a preview must never break the page
         snippet = ""
     snippet = snippet.replace("&amp;", "&")
-    search = str(search or "")
 
-    kpis = (
-        _kpi(len(portals), "Live portals", "green")
-        + _kpi(stats.get("total", 0), "Leads captured")
-        + _kpi(stats.get("last_24h", 0), "New in 24h", "green")
-        + _kpi(f"{stats.get('optin_pct', 0)}%", "Marketing opt-in", "amber"))
+    kpis = (_kpi("Live" if live else "Off", "Portal status",
+                 "green" if live else "amber")
+            + _kpi(stats.get("total", 0), "Leads captured")
+            + _kpi(stats.get("last_24h", 0), "New in 24h", "green")
+            + _kpi(f"{stats.get('optin_pct', 0)}%", "Marketing opt-in", "amber"))
 
-    studio = [
-        '<div class="box"><h2>Portal Studio</h2>',
-        f'<form method="post" action="/guest-wifi/save">', _hidden("csrf", csrf)]
+    studio = ['<div class="box"><h2>Portal Studio</h2>',
+              f'<form method="post" action="/device/guest-wifi/save">',
+              _hidden("csrf", csrf), _hidden("device", device)]
     if portal.get("id"):
         studio.append(_hidden("id", portal["id"]))
     studio += [
         '<div class="fields">',
-        _field("Brand name", "brand_name", portal.get("brand_name", "Guest Wi-Fi")),
+        _field("Brand name", "brand_name",
+               portal.get("brand_name", "Guest Wi-Fi")),
         _field("Portal slug", "slug", slug,
                extra=' placeholder="acme-guest" required'),
-        _field("Headline", "headline", portal.get(
-            "headline", guest_wifi.DEFAULTS["headline"]), extra=' class="full"'),
-        _field("Sub-headline", "subheadline", portal.get(
-            "subheadline", guest_wifi.DEFAULTS["subheadline"]), extra=' class="full"'),
+        _field("Headline", "headline",
+               portal.get("headline", guest_wifi.DEFAULTS["headline"]),
+               extra=' class="full"'),
+        _field("Sub-headline", "subheadline",
+               portal.get("subheadline", guest_wifi.DEFAULTS["subheadline"]),
+               extra=' class="full"'),
         _field("Logo URL", "logo_url", portal.get("logo_url", "")),
         _field("Accent colour", "accent_color",
                portal.get("accent_color", "#2563eb"), kind="color"),
@@ -150,15 +177,14 @@ def render_guest_wifi_page(user, csrf, portals, leads, stats, devices, *,
                portal.get("terms_text", guest_wifi.DEFAULTS["terms_text"]),
                extra=' class="full"'),
         '</div><h3>Hotspot and guest account</h3><div class="fields">',
-        '<label class="f">Router<select name="device">',
-        _options(devices, device), '</select></label>',
         _field("Hotspot interface", "hotspot_iface",
                portal.get("hotspot_iface", "vlan-guest")),
         _field("Guest subnet", "subnet", portal.get("subnet", "10.99.0.0/24")),
         _field("VLAN ID", "vlan_id", portal.get("vlan_id", "")),
         _field("Download Mbps", "down_mbps", portal.get("down_mbps", 10),
                kind="number"),
-        _field("Upload Mbps", "up_mbps", portal.get("up_mbps", 5), kind="number"),
+        _field("Upload Mbps", "up_mbps", portal.get("up_mbps", 5),
+               kind="number"),
         _field("Session minutes", "session_minutes",
                portal.get("session_minutes", 120), kind="number"),
         _field("Guest user", "guest_username",
@@ -180,9 +206,10 @@ def render_guest_wifi_page(user, csrf, portals, leads, stats, devices, *,
     ]
     if portal.get("id"):
         studio.append(
-            '<form method="post" action="/guest-wifi/delete"'
+            '<form method="post" action="/device/guest-wifi/delete"'
             f' onsubmit="{confirm_attr("Delete this portal and stop capturing leads?")}">'
-            + _hidden("csrf", csrf) + _hidden("id", portal["id"])
+            + _hidden("csrf", csrf) + _hidden("device", device)
+            + _hidden("id", portal["id"])
             + '<button type="submit">Delete portal</button></form>')
     studio.append('</div>')
 
@@ -196,16 +223,15 @@ def render_guest_wifi_page(user, csrf, portals, leads, stats, devices, *,
         f'<p class="muted" style="margin:12px 0 4px">Portal URL '
         f'<a href="{url}">{url}</a></p>',
         '<h3>Hotspot login.html override</h3><p class="muted">'
-        'Paste this into Files &rarr; hotspot on the router so guests land here '
-        'before being handed back to the hotspot.</p>',
+        'Paste this into Files &rarr; hotspot on this router so guests land '
+        'here before being handed back to the hotspot.</p>',
         f'<pre class="wifi-pre">{esc(snippet)}</pre>',
     ]
     if portal.get("id"):
         preview += [
-            '<form method="post" action="/guest-wifi/push">',
-            _hidden("csrf", csrf), _hidden("portal_id", portal["id"]),
-            '<label class="f">Router to provision<select name="device">',
-            _options(devices, device), '</select></label>',
+            '<form method="post" action="/device/guest-wifi/push">',
+            _hidden("csrf", csrf), _hidden("device", device),
+            _hidden("portal_id", portal["id"]),
             '<p><button class="btn" type="submit">Push to hotspot</button></p></form>']
     preview.append('</div>')
 
@@ -220,124 +246,96 @@ def render_guest_wifi_page(user, csrf, portals, leads, stats, devices, *,
             f'<td>{esc(lead.get("client_mac", ""))}</td>'
             f'<td>{esc(lead.get("marketing_optin", ""))}</td></tr>')
     if not lead_rows:
-        lead_rows = [
-            '<tr><td colspan="6" class="wifi-empty">No leads captured yet. '
-            'Share the portal URL with guests.</td></tr>']
+        lead_rows = ['<tr><td colspan="6" class="wifi-empty">'
+                     'No leads captured on this router yet. '
+                     'Share its portal URL with guests.</td></tr>']
+    csv_url = (f'/device/guest-wifi/leads.csv?name={esc(device)}'
+               f'{"&portal_id=" + esc(portal["id"]) if portal.get("id") else ""}')
     leads_box = [
         '<div class="box"><h2>Captured Leads</h2>',
-        '<div class="wifi-tools"><form method="get" action="/guest-wifi">'
+        '<div class="wifi-tools"><form method="get" action="/device">'
+        f'<input type="hidden" name="name" value="{esc(device)}">'
+        '<input type="hidden" name="tab" value="guest-wifi">'
         f'<input type="search" name="search" value="{esc(search)}" '
         'placeholder="Search name, email, phone, company or MAC">'
         '<button type="submit">Search</button></form>',
-        f'<a class="btn" href="/guest-wifi/leads.csv'
-        f'{"?portal_id=" + esc(portal["id"]) if portal.get("id") else ""}">'
-        'Export CSV</a></div>',
+        f'<a class="btn" href="{csv_url}">Export CSV</a></div>',
         '<div style="overflow-x:auto"><table><thead><tr>'
         '<th>Name</th><th>Email</th><th>Phone</th><th>Company</th>'
         '<th>MAC</th><th>Opt-in</th></tr></thead><tbody>',
         "".join(lead_rows), '</tbody></table></div></div>']
 
-    body = (_header(user, "/guest-wifi") + _flash(flash, error)
-            + '<div class="noc">' + kpis + '</div>'
-            + '<div class="wifi-grid">' + "".join(studio + preview) + '</div>'
-            + '<div style="padding:0 20px 20px">' + "".join(leads_box) + '</div>')
-    return _page("Guest Wi-Fi", body)
+    content = (_flash(flash, error) + '<div class="noc">' + kpis + '</div>'
+               + '<div class="wifi-grid">' + "".join(studio + preview) + '</div>'
+               + '<div style="padding:0 0 20px">' + "".join(leads_box) + '</div>')
+    return _device_page(user, device, "Guest Wi-Fi", tabbar, content)
 
 
-def _signal_badge(client):
-    dbm = client.get("signal_dbm")
-    try:
-        dbm = int(float(dbm))
-    except (TypeError, ValueError):
-        dbm = None
-    pct = client.get("signal_pct")
-    try:
-        pct = int(float(pct))
-    except (TypeError, ValueError):
-        pct = 100 if dbm is None else 0
-    if dbm is not None and pct == 100:
-        pct = max(0, min(100, 2 * (dbm + 100)))
-    cls = "" if pct >= 60 else "mid" if pct >= 35 else "low"
-    text = f"{dbm} dBm" if dbm is not None else f"{pct}%"
-    return f'<span class="sig {cls}">{esc(text)}</span>'
-
-
-def render_capsman_page(user, csrf, controllers, ssids, blocked_macs,
-                        fleet_live, devices, *, flash="", sync_results=None,
-                        error="") -> str:
-    """The owner's CAPsMAN page: controllers, SSIDs, live clients and ACL."""
-    controllers = list(controllers or [])
+def render_device_capsman_page(user, csrf, device, tabbar, controller, ssids,
+                               blocked_macs, live, *, flash="", error="",
+                               sync_result=None, edit_ssid=None) -> str:
+    """One router's Wi-Fi / CAPsMAN tab: its controller, SSIDs and clients."""
+    device = str(device or "")
+    controller = dict(controller or {})
     ssids = list(ssids or [])
     blocked = list(blocked_macs or [])
-    live = list(fleet_live or [])
-    results = list(sync_results or [])
-    devices = _device_names(devices)
-    aps = sum(len(view.get("aps", [])) for view in live)
-    clients = sum(len(view.get("clients", [])) for view in live)
+    view = _live_dict(live, device)
+    aps = list(view.get("aps", []))
+    clients = list(view.get("clients", []))
 
-    kpis = (_kpi(len(controllers), "Controllers", "green")
-            + _kpi(aps, "Access points")
-            + _kpi(clients, "Live clients", "green")
+    kpis = (_kpi(1 if controller else 0, "Controller", "green")
+            + _kpi(len(aps), "Access points")
+            + _kpi(len(clients), "Live clients", "green")
             + _kpi(len(blocked), "Blocked MACs", "amber"))
 
-    sync_html = ['<div class="box"><h2>Fleet sync</h2>'
-                 '<p class="muted">Publish these SSIDs and the blocked-client '
-                 'ACL to every enabled controller. A router that is offline is '
-                 'recorded and skipped; the others still sync.</p>'
-                 '<form method="post" action="/capsman/sync-all">',
-                 _hidden("csrf", csrf),
-                 '<button class="btn" type="submit">Sync All</button></form>']
-    if results:
-        sync_html.append('<table><thead><tr><th>Router</th><th>Status</th>'
-                         '<th>Changes</th><th>Detail</th></tr></thead><tbody>')
-        for result in results:
-            status = str(result.get("status", ""))
-            cls = "ok" if status in ("ok", "unchanged") else "crit"
-            detail = str(result.get("summary", "") or "")
-            error = str(result.get("error", "") or "")
-            if error:
-                detail = (detail + " — " + error).strip(" —")
-            sync_html.append(
-                f'<tr><td>{esc(result.get("device", ""))}</td>'
-                f'<td><span class="badge {cls}">{esc(status)}</span></td>'
-                f'<td>{esc(result.get("changes", 0))}</td>'
-                f'<td>{esc(detail)}</td></tr>')
-        sync_html.append('</tbody></table>')
-    sync_html.append('</div>')
+    driver = str(controller.get("driver", "auto") or "auto")
+    status = str(controller.get("last_sync_status", "") or "never")
+    cls = "ok" if status == "ok" else "warn" if status == "unchanged" else "crit"
+    summary = str(controller.get("last_sync_summary", "") or "")
+    sync = [
+        '<div class="box"><h2>Controller / sync</h2>',
+        '<div style="overflow-x:auto"><table><thead><tr><th>Driver</th>'
+        '<th>State</th><th>Last sync</th></tr></thead><tbody><tr>'
+        f'<td>{esc(driver)}</td>'
+        f'<td>{"enabled" if controller.get("enabled", 1) else "paused"}</td>'
+        f'<td><span class="badge {cls}">{esc(status)}</span>'
+        f'{"<div class=wifi-err>" + esc(summary) + "</div>" if summary else ""}'
+        '</td></tr></tbody></table></div>',
+        '<form method="post" action="/device/capsman/controller" class="fields">',
+        _hidden("csrf", csrf), _hidden("device", device),
+        '<label class="f">Driver<select name="driver">']
+    for value, label in (("auto", "Auto detect"), ("wifi", "RouterOS 7 wifi"),
+                         ("legacy", "Legacy caps-man")):
+        sync.append(f'<option value="{value}"'
+                    f'{" selected" if driver == value else ""}>{label}</option>')
+    sync += [
+        '</select></label><div class="chkrow">',
+        _checkbox("Enabled", "enabled", bool(controller.get("enabled", 1))),
+        '</div><p><button class="btn" type="submit">Save controller</button></p></form>',
+        '<form method="post" action="/device/capsman/sync">',
+        _hidden("csrf", csrf), _hidden("device", device),
+        '<p><button class="btn" type="submit">Sync to router</button></p></form>',
+    ]
+    if sync_result is not None:
+        result = dict(sync_result or {})
+        detail = str(result.get("summary", "") or "")
+        raw_error = str(result.get("error", "") or "")
+        if raw_error:
+            detail = (detail + " — " + raw_error).strip(" —")
+        rstatus = str(result.get("status", ""))
+        rcls = "ok" if rstatus in ("ok", "unchanged") else "crit"
+        sync.append(
+            '<table><thead><tr><th>Status</th><th>Changes</th>'
+            '<th>Detail</th></tr></thead><tbody><tr>'
+            f'<td><span class="badge {rcls}">{esc(rstatus)}</span></td>'
+            f'<td>{esc(result.get("changes", 0))}</td>'
+            f'<td>{esc(detail)}</td></tr></tbody></table>')
+    sync.append('</div>')
 
-    controller_rows = []
-    for row in controllers:
-        status = str(row.get("last_sync_status", "") or "never")
-        cls = "ok" if status == "ok" else "warn" if status == "unchanged" else "crit"
-        summary = str(row.get("last_sync_summary", "") or "")
-        controller_rows.append(
-            '<tr>'
-            f'<td>{esc(row.get("device", ""))}</td>'
-            f'<td>{esc(row.get("driver", "auto"))}</td>'
-            f'<td>{"enabled" if row.get("enabled", 1) else "paused"}</td>'
-            f'<td><span class="badge {cls}">{esc(status)}</span>'
-            f'{"<div class=wifi-err>" + esc(summary) + "</div>" if summary else ""}</td></tr>')
-    if not controller_rows:
-        controller_rows = ['<tr><td colspan="4" class="wifi-empty">'
-                           'No controllers yet. Add one below.</td></tr>']
-    ctrl_html = [
-        '<div class="box"><h2>Controllers / APs</h2>',
-        '<div style="overflow-x:auto"><table><thead><tr><th>Router</th>'
-        '<th>Driver</th><th>State</th><th>Last sync</th></tr></thead><tbody>',
-        "".join(controller_rows), '</tbody></table></div>',
-        '<form method="post" action="/capsman/controller" class="fields">',
-        _hidden("csrf", csrf),
-        '<label class="f">Router<select name="device">',
-        _options(devices), '</select></label>',
-        '<label class="f">Driver<select name="driver">'
-        '<option value="auto">Auto detect</option>'
-        '<option value="wifi">RouterOS 7 wifi</option>'
-        '<option value="legacy">Legacy caps-man</option></select></label>',
-        '<div class="chkrow">', _checkbox("Enabled", "enabled", True), '</div>',
-        '<p><button class="btn" type="submit">Add controller</button></p></form>',
-        '</div>']
-
-    selected = ssids[0] if ssids else {}
+    selected = {}
+    if edit_ssid not in (None, ""):
+        selected = next((s for s in ssids
+                         if str(s.get("id")) == str(edit_ssid)), {})
     ssid_rows = []
     for row in ssids:
         ssid_rows.append(
@@ -347,21 +345,25 @@ def render_capsman_page(user, csrf, controllers, ssids, blocked_macs,
             f'<td>{esc(row.get("purpose", ""))}</td>'
             f'<td>{esc(row.get("vlan_id", "") or "—")}</td>'
             f'<td>{esc(row.get("security_mode", ""))}</td>'
-            f'<td><form method="post" action="/capsman/ssid-delete"'
+            f'<td><a href="/device?name={esc(device)}&tab=capsman'
+            f'&edit_ssid={esc(row.get("id", ""))}">Edit</a></td>'
+            f'<td><form method="post" action="/device/capsman/ssid-delete"'
             f' onsubmit="{confirm_attr("Remove this SSID profile?")}">'
-            + _hidden("csrf", csrf) + _hidden("id", row.get("id", ""))
+            + _hidden("csrf", csrf) + _hidden("device", device)
+            + _hidden("id", row.get("id", ""))
             + '<button type="submit">Remove</button></form></td></tr>')
     if not ssid_rows:
-        ssid_rows = ['<tr><td colspan="6" class="wifi-empty">'
-                     'No SSID profiles saved yet.</td></tr>']
+        ssid_rows = ['<tr><td colspan="7" class="wifi-empty">'
+                     'No SSID profiles saved on this router yet.</td></tr>']
     ssid_form = [
         '<div class="box"><h2>SSIDs / VLANs</h2>',
         '<div style="overflow-x:auto"><table><thead><tr><th>Profile</th>'
         '<th>SSID</th><th>Purpose</th><th>VLAN</th><th>Security</th>'
-        '<th></th></tr></thead><tbody>', "".join(ssid_rows),
+        '<th></th><th></th></tr></thead><tbody>', "".join(ssid_rows),
         '</tbody></table></div>',
-        '<h3>Save a profile</h3><form method="post" action="/capsman/ssid-save" '
-        'class="fields">', _hidden("csrf", csrf)]
+        '<h3>Save a profile</h3><form method="post" '
+        'action="/device/capsman/ssid-save" class="fields">',
+        _hidden("csrf", csrf), _hidden("device", device)]
     if selected.get("id"):
         ssid_form.append(_hidden("id", selected["id"]))
     ssid_form += [
@@ -396,66 +398,69 @@ def render_capsman_page(user, csrf, controllers, ssids, blocked_macs,
         '</div>']
 
     ap_rows = []
-    for view in live:
-        device = str(view.get("device", ""))
-        for ap in view.get("aps", []):
-            ap_rows.append(
-                '<tr>'
-                f'<td>{esc(device)}</td>'
-                f'<td>{esc(ap.get("name", ""))}</td>'
-                f'<td>{esc(ap.get("identity", ""))}</td>'
-                f'<td>{esc(ap.get("address", ""))}</td>'
-                f'<td>{esc(ap.get("state", ""))}</td>'
-                f'<td>{esc(ap.get("model", ""))}</td>'
-                f'<td>{esc(ap.get("clients_count", 0))}</td></tr>')
+    for ap in aps:
+        ap_mac = str(ap.get("radio_mac") or ap.get("mac") or ap.get("radio") or "")
+        ap_rows.append(
+            '<tr>'
+            f'<td>{esc(ap.get("name", ""))}</td>'
+            f'<td>{esc(ap.get("identity", ""))}</td>'
+            f'<td>{esc(ap.get("address", ""))}</td>'
+            f'<td>{esc(ap.get("state", ""))}</td>'
+            f'<td>{esc(ap.get("model", ""))}</td>'
+            f'<td>{esc(ap.get("clients_count", 0))}</td>'
+            f'<td><form method="post" action="/device/capsman/adopt">'
+            + _hidden("csrf", csrf) + _hidden("device", device)
+            + _hidden("ap_mac", ap_mac)
+            + _hidden("ap_name", ap.get("name") or ap.get("identity") or "")
+            + '<button type="submit">Adopt</button></form></td></tr>')
     if not ap_rows:
         ap_rows = ['<tr><td colspan="7" class="wifi-empty">'
                    'No access points have checked in yet.</td></tr>']
     ap_html = [
         '<div class="box"><h2>Access points</h2>',
-        '<div style="overflow-x:auto"><table><thead><tr><th>Router</th>'
-        '<th>Name</th><th>Identity</th><th>Address</th><th>State</th>'
-        '<th>Model</th><th>Clients</th></tr></thead><tbody>',
+        '<div style="overflow-x:auto"><table><thead><tr><th>Name</th>'
+        '<th>Identity</th><th>Address</th><th>State</th><th>Model</th>'
+        '<th>Clients</th><th></th></tr></thead><tbody>',
         "".join(ap_rows), '</tbody></table></div></div>']
 
     client_rows = []
-    for view in live:
-        device = str(view.get("device", ""))
-        if view.get("error"):
-            client_rows.append(
-                f'<tr><td colspan="8"><div class="wifi-err">'
-                f'{esc(device)}: {esc(view["error"])}</div></td></tr>')
-        for client in view.get("clients", []):
-            mac = str(client.get("mac", ""))
-            client_id = str(client.get("id", ""))
-            blocked_mac = any(str(b.get("mac", "")).lower() == mac.lower()
-                              for b in blocked)
-            action = ('<span class="badge warn">blocked</span>' if blocked_mac else
-                      '<form method="post" action="/capsman/client-block"'
-                      f' onsubmit="{confirm_attr("Block this client?")}">'
-                      + _hidden("csrf", csrf) + _hidden("device", device)
-                      + _hidden("mac", mac)
-                      + '<button type="submit">Block</button></form>')
-            client_rows.append(
-                '<tr>'
-                f'<td>{esc(device)}</td><td>{esc(mac)}</td>'
-                f'<td>{esc(client.get("ip", ""))}</td>'
-                f'<td>{esc(client.get("ssid", ""))}</td>'
-                f'<td>{esc(client.get("ap", ""))}</td>'
-                f'<td>{_signal_badge(client)}</td>'
-                f'<td>{esc(client.get("uptime", ""))}</td>'
-                f'<td><form method="post" action="/capsman/client-disconnect">'
-                + _hidden("csrf", csrf) + _hidden("device", device)
-                + _hidden("client_id", client_id) + _hidden("mac", mac)
-                + '<button type="submit">Disconnect</button></form>'
-                + action + '</td></tr>')
+    if view.get("error"):
+        client_rows.append('<tr><td colspan="8"><div class="wifi-err">'
+                           f'{esc(view["error"])}</div></td></tr>')
+    blocked_set = {str(b.get("mac", "")).lower() for b in blocked}
+    for client in clients:
+        mac = str(client.get("mac", ""))
+        client_id = str(client.get("id", ""))
+        action = ('<span class="badge warn">blocked</span>'
+                  if mac.lower() in blocked_set else
+                  '<form method="post" action="/device/capsman/client-block"'
+                  f' onsubmit="{confirm_attr("Block this client?")}">'
+                  + _hidden("csrf", csrf) + _hidden("device", device)
+                  + _hidden("mac", mac)
+                  + '<button type="submit">Block</button></form>')
+        disconnect = ['<form method="post" '
+                      'action="/device/capsman/client-disconnect">',
+                      _hidden("csrf", csrf), _hidden("device", device)]
+        if client_id:
+            disconnect.append(_hidden("client_id", client_id))
+        disconnect += [_hidden("mac", mac),
+                       '<button type="submit">Disconnect</button></form>']
+        client_rows.append(
+            '<tr>'
+            f'<td>{esc(mac)}</td>'
+            f'<td>{esc(client.get("ip", ""))}</td>'
+            f'<td>{esc(client.get("ssid", ""))}</td>'
+            f'<td>{esc(client.get("ap", ""))}</td>'
+            f'<td>{_signal_badge(client)}</td>'
+            f'<td>{esc(client.get("uptime", ""))}</td>'
+            '<td>' + "".join(disconnect) + action + '</td></tr>')
     if not client_rows:
         client_rows = ['<tr><td colspan="8" class="wifi-empty">'
                        'No clients are associated right now.</td></tr>']
     client_html = [
         '<div class="box"><h2>Live clients</h2>',
-        '<div style="overflow-x:auto"><table><thead><tr><th>Router</th>'
-        '<th>MAC</th><th>IP</th><th>SSID</th><th>AP</th><th>Signal</th>'
+        '<div style="overflow-x:auto"><table><thead><tr><th>MAC</th>'
+        '<th>IP</th><th>SSID</th><th>AP</th><th>Signal</th>'
         '<th>Uptime</th><th>Actions</th></tr></thead><tbody>',
         "".join(client_rows), '</tbody></table></div></div>']
 
@@ -466,24 +471,23 @@ def render_capsman_page(user, csrf, controllers, ssids, blocked_macs,
             f'<td>{esc(row.get("mac", ""))}</td>'
             f'<td>{esc(row.get("reason", ""))}</td>'
             f'<td>{esc(row.get("blocked_by", ""))}</td>'
-            f'<td><form method="post" action="/capsman/client-unblock"'
+            f'<td><form method="post" action="/device/capsman/client-unblock"'
             f' onsubmit="{confirm_attr("Allow this MAC back onto Wi-Fi?")}">'
-            + _hidden("csrf", csrf) + _hidden("mac", row.get("mac", ""))
-            + _hidden("device", row.get("device", ""))
+            + _hidden("csrf", csrf) + _hidden("device", device)
+            + _hidden("mac", row.get("mac", ""))
             + '<button type="submit">Unblock</button></form></td></tr>')
     if not block_rows:
         block_rows = ['<tr><td colspan="4" class="wifi-empty">'
-                      'No MAC addresses are blocked.</td></tr>']
+                      'No MAC addresses are blocked on this router.</td></tr>']
     block_html = [
         '<div class="box"><h2>Blocked MACs</h2>',
         '<div style="overflow-x:auto"><table><thead><tr><th>MAC</th>'
         '<th>Reason</th><th>By</th><th></th></tr></thead><tbody>',
         "".join(block_rows), '</tbody></table></div></div>']
 
-    body = (_header(user, "/capsman") + _flash(flash, error)
-            + '<div class="noc">' + kpis + '</div>'
-            + '<div style="padding:16px 20px 0">' + "".join(sync_html) + '</div>'
-            + '<div class="wifi-grid">'
-            + "".join(ctrl_html + ssid_form + ap_html + client_html + block_html)
-            + '</div>')
-    return _page("Wi-Fi / CAPsMAN", body)
+    content = (_flash(flash, error) + '<div class="noc">' + kpis + '</div>'
+               + '<div style="padding:0 0 20px">' + "".join(sync) + '</div>'
+               + '<div class="wifi-grid">'
+               + "".join(ssid_form + ap_html + client_html + block_html)
+               + '</div>')
+    return _device_page(user, device, "Wi-Fi / CAPsMAN", tabbar, content)

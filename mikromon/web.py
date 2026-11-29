@@ -2319,9 +2319,9 @@ def _render_dashboard(store, state, user=None, allowed=None, csrf="",
 
 
 # Flat tabs on the device bar.
-_DEVICE_TABS = ["Overview", "Provision", "Routes", "WAN", "Security",
-                "DNS", "Queues", "Port forwarding",
-                "VPN", "Scripts"]
+_DEVICE_TABS = ["Overview", "Provision", "Routes", "WAN", "Wi-Fi",
+                "Guest Wi-Fi", "Security", "DNS", "Queues",
+                "Port forwarding", "VPN", "Scripts"]
 _MAINT_ITEMS = [("Update", "update"), ("Backups", "backups"),
                 ("Departments", "departments"),
                 ("Extra WireGuard", "wgextra"),
@@ -2330,6 +2330,7 @@ _MAINT_ITEMS = [("Update", "update"), ("Backups", "backups"),
 # label -> url slug (all tabs are wired to the engine now)
 _LIVE_TABS = {"Overview": "", "Provision": "provision",
               "Routes": "routes", "WAN": "wan",
+              "Wi-Fi": "capsman", "Guest Wi-Fi": "guest-wifi",
               "Security": "security", "Restrict access": "harden",
               "DNS": "nextdns",
               "Queues": "qos", "QoS": "qos", "Port forwarding": "portfwd",
@@ -2349,10 +2350,10 @@ _LIVE_TABS = {"Overview": "", "Provision": "provision",
 #   wgextra -- a new tunnel and its routes are read as a plan before they go.
 _INSTANT_TOGGLE_OFF = {"update", "scripts", "remote", "wgextra"}
 
-_ADMIN_TABS = {"provision", "routes", "wan", "security", "harden", "nextdns",
-               "qos", "portfwd", "remote", "tunnel", "scripts",
-               "update", "backups", "tempaccess", "interfaces", "share",
-               "wgextra"}
+_ADMIN_TABS = {"provision", "routes", "wan", "capsman", "guest-wifi",
+               "security", "harden", "nextdns", "qos", "portfwd",
+               "remote", "tunnel", "scripts", "update", "backups",
+               "tempaccess", "interfaces", "share", "wgextra"}
 
 
 def _help_dot(anchor: str, what: str = "") -> str:
@@ -9234,35 +9235,6 @@ def _wifi_connect(cfg):
     return _capsman_connect(cfg)
 
 
-def _capsman_device_configs(devices_db, defaults, names, org_id=None) -> list:
-    """Build DeviceConfigs for named routers, optionally only this org's.
-
-    A controller row can outlive a device transfer. Sync must not use that
-    stale row as permission to write to a router that now belongs to someone
-    else, so the caller passes the acting owner's org and we check it here.
-    """
-    if not devices_db:
-        return []
-    from .config import build_device
-    from .devices_store import DevicesStore
-    store = DevicesStore(devices_db)
-    out = []
-    try:
-        for name in names or []:
-            if org_id is not None and store.org_of(name) != org_id:
-                continue
-            raw = store.raw(name)
-            if raw is None:
-                continue
-            try:
-                out.append(build_device(raw, defaults or {}))
-            except Exception:  # noqa: BLE001 - one bad row must not stop sync
-                log.exception("capsman: device %s has an invalid config", name)
-    finally:
-        store.close()
-    return out
-
-
 def _capsman_error_text(value) -> str:
     """Keep a router error readable but bounded; the renderer escapes it."""
     text = str(value or "")
@@ -9547,9 +9519,10 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 with open(path, "rb") as fh:
                     shutil.copyfileobj(fh, self.wfile, length=1024 * 1024)
 
-        def _redirect(self, location, headers=None, *, external=False):
+        def _redirect(self, location, headers=None, *, external=False,
+                      code=303):
             location = safe_location(location, external=external)
-            self.send_response(303)
+            self.send_response(code)
             self.send_header("Location", location)
             for k, v in (headers or {}).items():
                 self.send_header(k, v)
@@ -9930,31 +9903,19 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._serve_admin(user)
             if path == "/devices":
                 return self._serve_devices(url, user)
-            if path in ("/guest-wifi", "/guest-wifi/leads.csv", "/capsman"):
-                if not AuthStore.is_owner(user):
-                    return self._send(403, "forbidden")
-                if path == "/guest-wifi":
-                    return self._wifi_guest_page(
-                        user, search=parse_qs(url.query).get("search", [""])[0],
-                        flash=parse_qs(url.query).get("ok", [""])[0],
-                        error=parse_qs(url.query).get("error", [""])[0])
-                if path == "/capsman":
-                    return self._wifi_capsman_page(
-                        user, flash=parse_qs(url.query).get("ok", [""])[0],
-                        error=parse_qs(url.query).get("error", [""])[0])
-                # The CSV is always scoped by the signed-in owner's org; a
-                # portal id from another company simply matches no rows.
-                org = user.get("org_id")
-                portal_id = parse_qs(url.query).get("portal_id", [""])[0]
-                store = self._guest_wifi_store()
-                try:
-                    csv_text = store.export_leads_csv(org, portal_id=portal_id)
-                finally:
-                    store.close()
-                return self._send(
-                    200, csv_text, "text/csv; charset=utf-8",
-                    {"Content-Disposition": 'attachment; filename="guest-leads.csv"',
-                     "Cache-Control": "no-store"})
+            if path == "/device/guest-wifi/leads.csv":
+                return self._device_guest_leads_csv(url, user)
+            # The old top-level links predate per-router tabs. Keep them as
+            # bookmarks: a manageable router lands on its own tab, everything
+            # else lands on the dashboard instead of an org-wide page that no
+            # longer exists.
+            if path in ("/guest-wifi", "/capsman"):
+                dev = parse_qs(url.query).get("device", [""])[0]
+                tab = "guest-wifi" if path == "/guest-wifi" else "capsman"
+                if dev and self._can_manage_device(user, dev):
+                    return self._redirect(
+                        f"/device?name={quote(dev)}&tab={tab}", code=302)
+                return self._redirect("/dashboard", code=302)
             if path == "/logs":
                 return self._serve_logs(user)
 
@@ -10041,6 +10002,18 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     # gate above, so on this page viewing == managing).
                     can_manage = self._can_manage_device(user, dev)
                     tab = q.get("tab", [""])[0]
+                    if tab in ("capsman", "guest-wifi"):
+                        if not can_manage:
+                            return self._send(403, "forbidden")
+                        flash = q.get("ok", [""])[0]
+                        error = q.get("error", [""])[0]
+                        if tab == "capsman":
+                            return self._device_capsman_page(
+                                dev, user, flash=flash, error=error,
+                                edit_ssid=q.get("edit_ssid", [""])[0])
+                        return self._device_guest_wifi_page(
+                            dev, user, flash=flash, error=error,
+                            search=q.get("search", [""])[0])
                     if tab == "backups":
                         if not can_manage:
                             return self._send(403, "forbidden")
@@ -12039,17 +12012,19 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 devices_db or state_file, "capsman.db"))
 
         def _wifi_cfg(self, device, user):
-            """A DeviceConfig only when this router belongs to this owner.
+            """A DeviceConfig only for a router this person may manage.
 
-            A name that does not exist passes the generic _owns_target check
-            (it may be a router being added), but every Wi-Fi action here
-            talks to an existing router, so it gets checked again.
+            The old owner-only org check also blocked a member who was
+            allocated the router and a cross-company share granted with
+            management. Every Wi-Fi action talks to an existing router, so
+            the shared device-management gate is the one that decides.
             """
-            if not device or not user:
+            if not device or not user or not self._can_manage_device(
+                    user, device):
                 return None
             ds = self._devstore()
             try:
-                if ds is None or ds.org_of(device) != user.get("org_id"):
+                if ds is None:
                     return None
                 raw = ds.raw(device)
             finally:
@@ -12110,71 +12085,115 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                         ds.close()
             return hosts
 
-        def _wifi_fleet_live(self, controllers, user):
-            """Read every enabled controller; keep one dead site off the page."""
-            from . import capsman as C
-            out = []
-            for row in controllers:
-                if not _wifi_enabled(row):
-                    continue
-                device = str(row.get("device", ""))
-                driver = str(row.get("driver", "auto") or "auto")
-                blank = {"device": device, "driver": driver,
-                         "capsman_enabled": False, "aps": [], "ssids": [],
-                         "clients": [], "blocked": [], "error": ""}
-                cfg = self._wifi_cfg(device, user)
-                if cfg is None:
-                    out.append({**blank, "error": "This router is no longer "
-                                "in your company's inventory."})
-                    continue
-                api = None
-                try:
-                    api = _capsman_connect(cfg)
-                    view = C.read_controller(api, device, driver)
-                except Exception as exc:  # noqa: BLE001 - other sites still show
-                    view = {**blank, "error": _capsman_error_text(exc)}
-                finally:
-                    if api is not None and hasattr(api, "close"):
-                        try:
-                            api.close()
-                        except Exception:  # noqa: BLE001 - teardown is best effort
-                            log.exception("wifi: could not close %s", device)
-                out.append(view)
-            return out
+        def _device_org(self, device, user):
+            """The org whose stores hold this router's Wi-Fi state.
 
-        def _wifi_guest_page(self, user, *, flash="", error="", search=""):
-            from .web_wifi import render_guest_wifi_page
-            org = user.get("org_id")
+            DevicesStore is authoritative; a router added to an older state
+            file has no org row, in which case the signed-in org is the only
+            sensible fallback. Shared routers keep their owner's org so both
+            sides see the same portal, SSIDs and blocked MACs.
+            """
+            org = None
+            ds = self._devstore()
+            try:
+                if ds is not None:
+                    org = ds.org_of(device)
+            finally:
+                if ds:
+                    ds.close()
+            return org if org is not None else (user or {}).get("org_id")
+
+        def _device_guest_leads_csv(self, url, user):
+            q = parse_qs(url.query)
+            dev = q.get("name", [""])[0]
+            if not self._can_manage_device(user, dev):
+                return self._send(403, "forbidden")
+            org = self._device_org(dev, user)
+            portal_id = q.get("portal_id", [""])[0]
             store = self._guest_wifi_store()
             try:
-                portals = store.list_portals(org)
-                leads = store.list_leads(org, search=search)
-                stats = store.lead_stats(org)
+                if portal_id:
+                    # Check the id itself: exact_device lookup would return
+                    # this router's own portal and quietly ignore the id.
+                    portal = store.get_portal(org, portal_id=portal_id)
+                    if (portal is None or
+                            str(portal.get("device", "")) != dev):
+                        return self._send(403, "forbidden")
+                csv_text = store.export_leads_csv(
+                    org, device=dev, portal_id=portal_id or None)
             finally:
                 store.close()
-            page = render_guest_wifi_page(
-                user, self._session()["csrf"], portals, leads, stats,
-                self._org_routers(org), base_url=self._wifi_portal_base(),
-                flash=flash, error=error, search=search)
+            return self._send(
+                200, csv_text, "text/csv; charset=utf-8",
+                {"Content-Disposition": 'attachment; filename="guest-leads.csv"',
+                 "Cache-Control": "no-store"})
+
+        def _device_guest_wifi_page(self, device, user, *, flash="", error="",
+                                    search=""):
+            from .web_wifi import render_device_guest_wifi_page
+            org = self._device_org(device, user)
+            sess = self._session()
+            csrf = sess["csrf"] if sess else ""
+            tabbar = _device_tabbar(
+                device, "guest-wifi", True, csrf)
+            store = self._guest_wifi_store()
+            try:
+                portals = store.list_portals(org, device=device)
+                leads = store.list_leads(org, device=device, search=search)
+                stats = store.lead_stats(org, device=device)
+            finally:
+                store.close()
+            page = render_device_guest_wifi_page(
+                user, csrf, device, tabbar, portals, leads, stats,
+                base_url=self._wifi_portal_base(), flash=flash, error=error,
+                search=search)
             return self._send(200, page, "text/html; charset=utf-8")
 
-        def _wifi_capsman_page(self, user, *, flash="", error="",
-                               sync_results=None):
-            from .web_wifi import render_capsman_page
-            org = user.get("org_id")
+        def _device_capsman_page(self, device, user, *, flash="", error="",
+                                 sync_result=None, edit_ssid=None, live=None):
+            from .web_wifi import render_device_capsman_page
+            org = self._device_org(device, user)
+            sess = self._session()
+            csrf = sess["csrf"] if sess else ""
+            tabbar = _device_tabbar(device, "capsman", True, csrf)
             store = self._capsman_store()
             try:
-                controllers = store.list_controllers(org)
-                ssids = store.list_ssids(org)
-                blocked = store.list_blocked_macs(org)
+                controller = store.get_controller(org, device)
+                ssids = store.list_ssids(org, device=device)
+                blocked = store.list_blocked_macs(org, device=device)
             finally:
                 store.close()
-            page = render_capsman_page(
-                user, self._session()["csrf"], controllers, ssids, blocked,
-                self._wifi_fleet_live(controllers, user),
-                self._org_routers(org), flash=flash, error=error,
-                sync_results=sync_results)
+            if live is None:
+                live = self._wifi_single_live(device, user, controller)
+            page = render_device_capsman_page(
+                user, csrf, device, tabbar, controller, ssids, blocked, live,
+                flash=flash, error=error, sync_result=sync_result,
+                edit_ssid=edit_ssid)
             return self._send(200, page, "text/html; charset=utf-8")
+
+        def _wifi_single_live(self, device, user, controller=None):
+            """One router's live Wi-Fi view for its own CAPsMAN tab."""
+            from . import capsman as C
+            driver = str((controller or {}).get("driver", "auto") or "auto")
+            blank = {"device": device, "driver": driver,
+                     "capsman_enabled": False, "aps": [], "ssids": [],
+                     "clients": [], "blocked": [], "error": ""}
+            cfg = self._wifi_cfg(device, user)
+            if cfg is None:
+                return {**blank, "error": "This router is no longer "
+                        "in your company's inventory."}
+            api = None
+            try:
+                api = _capsman_connect(cfg)
+                return C.read_controller(api, device, driver)
+            except Exception as exc:  # noqa: BLE001 - show it on the tab
+                return {**blank, "error": _capsman_error_text(exc)}
+            finally:
+                if api is not None and hasattr(api, "close"):
+                    try:
+                        api.close()
+                    except Exception:  # noqa: BLE001 - teardown is best effort
+                        log.exception("wifi: could not close %s", device)
 
         def _access_store(self):
             """The on-demand access grant store, or None when the feature is
@@ -16288,7 +16307,18 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                              "/device/departments",
                              "/dashboard/suggestion",
                              "/device/remote-regenerate", "/device/remote-test",
-                             "/device/ai-recheck", "/device/wan-test")
+                             "/device/ai-recheck", "/device/wan-test",
+                             "/device/guest-wifi/save",
+                             "/device/guest-wifi/delete",
+                             "/device/guest-wifi/push",
+                             "/device/capsman/controller",
+                             "/device/capsman/ssid-save",
+                             "/device/capsman/ssid-delete",
+                             "/device/capsman/sync",
+                             "/device/capsman/adopt",
+                             "/device/capsman/client-disconnect",
+                             "/device/capsman/client-block",
+                             "/device/capsman/client-unblock")
             if path in _DEVICE_WRITE:
                 if not self._can_manage_device(user, flat.get("device", "")):
                     return self._deny_manage(user, flat.get("device", ""), path)
@@ -16350,12 +16380,12 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     return self._device_remote_test_post(flat, user)
                 if path == "/device/wan-test":
                     return self._device_wan_test_post(flat, user)
+                if path.startswith(("/device/guest-wifi/", "/device/capsman/")):
+                    return self._post_device_wifi(path, flat, user)
             # Everything below is OWNER-ONLY (org-level: inventory, users,
             # billing, server ops).
             if not AuthStore.is_admin(user or {}):
                 return self._send(403, "forbidden")
-            if path.startswith(("/guest-wifi/", "/capsman/")):
-                return self._post_wifi(path, flat, user)
             # Billing routes (owner only, no device ownership check needed).
             if path == "/billing/subscribe":
                 return self._post_billing_subscribe(flat, user)
@@ -16444,13 +16474,13 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._send(400, f"Error: {exc}")
             return self._redirect("/admin")
 
-        def _post_wifi(self, path, flat, user):
-            """The owner-only Guest Wi-Fi and CAPsMAN forms.
+        def _post_device_wifi(self, path, flat, user):
+            """Write one router's Guest Wi-Fi or Wi-Fi / CAPsMAN state.
 
-            Every device named in a form is checked against the owner's org
-            before a store is touched or a router is opened. Router failures
-            are shown on the page rather than turning a single dead site into
-            a 500 with no way back.
+            Login, CSRF and _can_manage_device have already run on every path
+            in _DEVICE_WRITE. The device in the form is the only router this
+            handler will read, write, export or connect to; an id from another
+            router is refused even when it belongs to the same company.
             """
             from . import capsman as C
             from . import guest_wifi as W
@@ -16458,18 +16488,17 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             from .push import Pusher
             from .push.api import PushError
 
-            org = user.get("org_id")
+            device = str(flat.get("device", "") or "")
+            org = self._device_org(device, user)
             actor = (user.get("login") or user.get("email")
                      or user.get("username") or "")
+            audit = self._auditlog()
 
             def problem(exc):
-                text = _capsman_error_text(exc)
-                return text or "The router refused that change."
+                return _capsman_error_text(exc) or (
+                    "The router refused that change.")
 
-            def pusher_for(cfg, api, audit=None):
-                # sync_all_controllers accepts a ready Pusher as well as a
-                # bare API. Keep the same convention for the single-site
-                # actions; anything handed here is always committed.
+            def pusher_for(cfg, api):
                 if (hasattr(api, "apply") and hasattr(api, "api")
                         and hasattr(api.api, "fetch")):
                     if not getattr(api, "dry_run", True):
@@ -16478,247 +16507,293 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                                   user=actor)
                 return Pusher(cfg, api, dry_run=False, audit=audit, user=actor)
 
-            if path.startswith("/guest-wifi/"):
-                if not self._owns_target({"device": flat.get("device", "")},
-                                         user):
-                    return self._send(403, "forbidden")
-                store = self._guest_wifi_store()
+            def guest_page(*, flash="", error=""):
+                return self._device_guest_wifi_page(
+                    device, user, flash=flash, error=error)
+
+            def caps_page(*, flash="", error="", sync_result=None, live=None):
+                # A router write that already opened the API passes its own
+                # live view here. Settings-only writes let the page read once
+                # while it renders, so the result never shows an empty fleet.
+                return self._device_capsman_page(
+                    device, user, flash=flash, error=error,
+                    sync_result=sync_result, live=live)
+
+            def live_view(api, driver="auto"):
+                """Reuse the write's API connection for the result's live boxes."""
                 try:
-                    if path == "/guest-wifi/save":
-                        fields = (
-                            "id", "slug", "device", "brand_name", "headline",
-                            "subheadline", "logo_url", "accent_color",
-                            "bg_color", "terms_text", "redirect_url",
-                            "hotspot_iface", "subnet", "vlan_id", "down_mbps",
-                            "up_mbps", "session_minutes", "guest_username",
-                            "guest_password", "shared_secret")
-                        data = {k: flat[k] for k in fields if k in flat}
-                        # HTML checkboxes are absent when unchecked. Treat an
-                        # absent key as off here; the renderer also emits a
-                        # hidden 0 so a checked box still arrives as "1".
-                        for flag in ("require_name", "require_email",
-                                     "require_phone", "require_company",
-                                     "show_marketing_optin", "enabled"):
-                            data[flag] = _wifi_flag(flat, flag)
-                        if data.get("device") and self._wifi_cfg(
-                                data["device"], user) is None:
-                            return self._wifi_guest_page(
-                                user, error="Choose one of your company's "
-                                "routers.")
+                    return C.read_controller(api, device, driver)
+                except Exception as exc:  # noqa: BLE001 - show the write result
+                    log.warning("wifi: live read after write failed: %s", exc)
+                    return {"device": device, "driver": driver, "aps": [],
+                            "clients": [], "error": ""}
+
+            def note(feature, summary, status="ok", mode="settings"):
+                if audit is not None:
+                    audit.append(device, actor, feature, mode, status, summary)
+
+            try:
+                if path.startswith("/device/guest-wifi/"):
+                    store = self._guest_wifi_store()
+                    try:
+                        if path == "/device/guest-wifi/save":
+                            fields = (
+                                "id", "slug", "brand_name", "headline",
+                                "subheadline", "logo_url", "accent_color",
+                                "bg_color", "terms_text", "redirect_url",
+                                "hotspot_iface", "subnet", "vlan_id",
+                                "down_mbps", "up_mbps", "session_minutes",
+                                "guest_username", "guest_password",
+                                "shared_secret")
+                            data = {k: flat[k] for k in fields if k in flat}
+                            data["device"] = device
+                            for flag in ("require_name", "require_email",
+                                         "require_phone", "require_company",
+                                         "show_marketing_optin", "enabled"):
+                                data[flag] = _wifi_flag(flat, flag)
+                            portal_id = flat.get("id", "")
+                            if portal_id:
+                                existing = store.get_portal(
+                                    org, portal_id=portal_id)
+                                if (existing is None or
+                                        str(existing.get("device", "")) != device):
+                                    return guest_page(
+                                        error="That portal does not belong to "
+                                        "this device.")
+                                data["id"] = portal_id
+                            else:
+                                current = store.get_portal(
+                                    org, exact_device=True, device=device)
+                                if current is not None:
+                                    data["id"] = current["id"]
+                                # upsert_portal adopts a row by slug. Without
+                                # this check a router with no portal could
+                                # claim another router's slug and carry its
+                                # captured leads across with it.
+                                slug = str(data.get("slug", "") or "").strip()
+                                if slug:
+                                    by_slug = store.get_portal_by_slug(slug)
+                                    if (by_slug is not None and
+                                            (by_slug.get("org_id") != org or
+                                             str(by_slug.get("device", ""))
+                                             != device)):
+                                        return guest_page(
+                                            error="That portal slug belongs "
+                                            "to another router.")
+                            if self._wifi_cfg(device, user) is None:
+                                return guest_page(
+                                    error="This router is no longer in your "
+                                    "company's inventory.")
+                            try:
+                                store.upsert_portal(org, data)
+                            except (W.GuestWifiError, ValueError) as exc:
+                                return guest_page(error=str(exc))
+                            note("guestwifi", "portal saved")
+                            return guest_page(flash="Portal saved")
+
+                        if path == "/device/guest-wifi/delete":
+                            portal_id = flat.get("id", "")
+                            portal = store.get_portal(org, portal_id=portal_id)
+                            if (portal is None or
+                                    str(portal.get("device", "")) != device):
+                                return guest_page(
+                                    error="That portal does not belong to "
+                                    "this device.")
+                            if not store.delete_portal(org, portal_id):
+                                return guest_page(
+                                    error="That portal does not belong to "
+                                    "this device.")
+                            note("guestwifi", "portal removed")
+                            return guest_page(flash="Portal removed")
+
+                        if path == "/device/guest-wifi/push":
+                            portal_id = flat.get("portal_id") or None
+                            portal = store.get_portal(
+                                org, portal_id=portal_id,
+                                exact_device=True, device=device)
+                            if portal_id is not None:
+                                by_id = store.get_portal(org, portal_id=portal_id)
+                                if (by_id is None or
+                                        str(by_id.get("device", "")) != device):
+                                    portal = None
+                            if portal is None:
+                                return guest_page(
+                                    error="That portal does not belong to "
+                                    "this device.")
+                            cfg = self._wifi_cfg(device, user)
+                            if cfg is None:
+                                return guest_page(
+                                    error="This router is no longer in your "
+                                    "company's inventory.")
+                            api = None
+                            try:
+                                api = _wifi_connect(cfg)
+                                pusher = pusher_for(cfg, api)
+                                host = (urlparse(self._wifi_portal_base()).hostname
+                                        or "portal")
+                                plan = W.build_hotspot_plan(
+                                    pusher, cfg, portal, host)
+                                pusher.apply(plan, feature="guestwifi")
+                            except (W.GuestWifiError, PushError, DeviceError,
+                                    ValueError, OSError) as exc:
+                                log.exception("guest wifi: push to %s failed",
+                                              device)
+                                return guest_page(error=problem(exc))
+                            finally:
+                                if api is not None and hasattr(api, "close"):
+                                    try:
+                                        api.close()
+                                    except Exception:  # noqa: BLE001
+                                        log.exception("guest wifi: close failed")
+                            return guest_page(flash="Hotspot provisioned")
+                        return self._not_found(user)
+                    finally:
+                        store.close()
+
+                store = self._capsman_store()
+                try:
+                    driver = str(flat.get("driver", "auto") or "auto")
+
+                    if path == "/device/capsman/controller":
+                        if self._wifi_cfg(device, user) is None:
+                            return caps_page(
+                                error="This router is no longer in your "
+                                "company's inventory.")
                         try:
-                            store.upsert_portal(org, data)
-                        except (W.GuestWifiError, ValueError) as exc:
-                            return self._wifi_guest_page(user, error=str(exc))
-                        return self._wifi_guest_page(user, flash="Portal saved")
+                            store.set_controller(
+                                org, device,
+                                enabled=_wifi_flag(flat, "enabled"),
+                                driver=driver)
+                        except (C.CapsmanError, ValueError) as exc:
+                            return caps_page(error=str(exc))
+                        note("capsman", "controller saved")
+                        return caps_page(flash="Controller saved")
 
-                    if path == "/guest-wifi/delete":
-                        if not store.delete_portal(org, flat.get("id", "")):
-                            return self._wifi_guest_page(
-                                user, error="That portal does not belong to "
-                                "this organisation.")
-                        return self._wifi_guest_page(user, flash="Portal removed")
+                    if path == "/device/capsman/ssid-save":
+                        fields = ("id", "name", "ssid", "purpose", "vlan_id",
+                                  "security_mode", "passphrase", "bridge",
+                                  "band", "down_mbps", "up_mbps")
+                        data = {k: flat[k] for k in fields if k in flat}
+                        data["client_isolation"] = _wifi_flag(
+                            flat, "client_isolation")
+                        data["enabled"] = _wifi_flag(flat, "enabled")
+                        try:
+                            store.upsert_ssid(org, data, device=device)
+                        except (C.CapsmanError, ValueError) as exc:
+                            return caps_page(error=str(exc))
+                        note("capsman", "SSID saved")
+                        return caps_page(flash="SSID saved")
 
-                    if path == "/guest-wifi/push":
-                        portal = store.get_portal(
-                            org, flat.get("portal_id") or None)
-                        if portal is None:
-                            return self._wifi_guest_page(
-                                user, error="That portal does not belong to "
-                                "this organisation.")
-                        device = flat.get("device") or portal.get("device", "")
+                    if path == "/device/capsman/ssid-delete":
+                        if not store.delete_ssid(
+                                org, flat.get("id", ""), device=device):
+                            return caps_page(
+                                error="That SSID does not belong to this "
+                                "device.")
+                        note("capsman", "SSID removed")
+                        return caps_page(flash="SSID removed")
+
+                    if path == "/device/capsman/sync":
                         cfg = self._wifi_cfg(device, user)
                         if cfg is None:
-                            return self._wifi_guest_page(
-                                user, error="Choose one of your company's "
-                                "routers.")
-                        api = None
-                        audit = self._auditlog()
+                            return caps_page(
+                                error="This router is no longer in your "
+                                "company's inventory.")
                         try:
-                            api = _wifi_connect(cfg)
-                            pusher = pusher_for(cfg, api, audit)
-                            host = (urlparse(self._wifi_portal_base()).hostname
-                                    or "portal")
-                            plan = W.build_hotspot_plan(
-                                pusher, cfg, portal, host)
-                            pusher.apply(plan, feature="guestwifi")
-                        except (W.GuestWifiError, PushError, DeviceError,
-                                ValueError, OSError) as exc:
-                            log.exception("guest wifi: push to %s failed", device)
-                            return self._wifi_guest_page(
-                                user, error=problem(exc))
-                        finally:
-                            if api is not None and hasattr(api, "close"):
-                                try:
-                                    api.close()
-                                except Exception:  # noqa: BLE001
-                                    log.exception("guest wifi: close failed")
-                            if audit:
-                                audit.close()
-                        return self._wifi_guest_page(
-                            user, flash="Hotspot provisioned")
-                finally:
-                    store.close()
-                return self._not_found(user)
+                            result = C.sync_controller(
+                                org, store, cfg, connect_fn=_capsman_connect,
+                                user=actor, audit=audit)
+                        except Exception as exc:  # noqa: BLE001
+                            log.exception("capsman: sync of %s failed", device)
+                            return caps_page(error=problem(exc))
+                        good = result.get("status") in ("ok", "unchanged")
+                        return caps_page(
+                            flash="Sync finished" if good else "",
+                            error="" if good else str(result.get("error")
+                                                      or result.get("summary")
+                                                      or "Sync failed"),
+                            sync_result=result)
 
-            if not path.startswith("/capsman/"):
-                return self._not_found(user)
+                    if not path.startswith("/device/capsman/"):
+                        return self._not_found(user)
 
-            if not self._owns_target({"device": flat.get("device", "")}, user):
-                return self._send(403, "forbidden")
-            audit = self._auditlog()
-            store = self._capsman_store()
-            try:
-                controllers = store.list_controllers(org)
-
-                def caps_error(exc):
-                    return self._wifi_capsman_page(user, error=problem(exc))
-
-                def target():
-                    """(cfg, controller row, device) for a router action."""
-                    device = (flat.get("device", "")
-                              or (controllers[0]["device"] if controllers else ""))
                     cfg = self._wifi_cfg(device, user)
                     if cfg is None:
-                        return None
-                    row = next((c for c in controllers
-                                if c["device"] == device), {})
-                    return cfg, row, device
-
-                if path == "/capsman/controller":
-                    device = flat.get("device", "")
-                    if self._wifi_cfg(device, user) is None:
-                        return self._wifi_capsman_page(
-                            user, error="Choose one of your company's routers.")
-                    driver = flat.get("driver", "auto") or "auto"
-                    try:
-                        store.set_controller(
-                            org, device,
-                            enabled=_wifi_flag(flat, "enabled"),
-                            driver=driver)
-                    except (C.CapsmanError, ValueError) as exc:
-                        return caps_error(exc)
-                    return self._wifi_capsman_page(
-                        user, flash="Controller saved")
-
-                if path == "/capsman/ssid-save":
-                    fields = ("id", "name", "ssid", "purpose", "vlan_id",
-                              "security_mode", "passphrase", "bridge", "band",
-                              "down_mbps", "up_mbps")
-                    data = {k: flat[k] for k in fields if k in flat}
-                    data["client_isolation"] = _wifi_flag(
-                        flat, "client_isolation")
-                    data["enabled"] = _wifi_flag(flat, "enabled")
-                    try:
-                        store.upsert_ssid(org, data)
-                    except (C.CapsmanError, ValueError) as exc:
-                        return caps_error(exc)
-                    return self._wifi_capsman_page(user, flash="SSID saved")
-
-                if path == "/capsman/ssid-delete":
-                    if not store.delete_ssid(org, flat.get("id", "")):
-                        return self._wifi_capsman_page(
-                            user, error="That SSID does not belong to this "
-                            "organisation.")
-                    return self._wifi_capsman_page(user, flash="SSID removed")
-
-                if path == "/capsman/sync-all":
-                    names = [c["device"] for c in controllers
-                             if _wifi_enabled(c)]
-                    configs = _capsman_device_configs(
-                        devices_db, defaults, names, org_id=org)
-                    results = C.sync_all_controllers(
-                        org, store, configs, connect_fn=_capsman_connect,
-                        user=actor, audit=audit)
-                    return self._wifi_capsman_page(
-                        user, flash="Fleet sync finished", sync_results=results)
-
-                if path == "/capsman/client-unblock":
-                    mac = flat.get("mac", "")
-                    pair = target()
-                    if pair is None:
-                        # No controller to change: the local list is the only
-                        # ACL there is, so clearing it is still a success.
-                        try:
-                            store.unblock_mac(org, mac)
-                        except (C.CapsmanError, ValueError) as exc:
-                            return caps_error(exc)
-                        return self._wifi_capsman_page(
-                            user, flash="Client unblocked")
-                    cfg, row, device = pair
+                        return caps_page(
+                            error="This router is no longer in your "
+                            "company's inventory.")
+                    controller = store.get_controller(org, device) or {}
+                    router_driver = str(controller.get("driver", "auto") or "auto")
                     api = None
+                    flash = ""
                     try:
                         api = _capsman_connect(cfg)
-                        pusher = pusher_for(cfg, api, audit)
-                        plan = C.unblock_client_plan(
-                            pusher, cfg, mac,
-                            driver_pref=str(row.get("driver", "auto") or "auto"))
-                        pusher.apply(plan, feature="capsman")
-                        # Only forget the block once the router agrees. A
-                        # failed apply leaves the row for the next Sync All.
-                        store.unblock_mac(org, mac)
-                    except Exception as exc:  # noqa: BLE001 - ACL is still set
-                        log.exception("capsman: unblock on %s failed", device)
-                        return caps_error(exc)
+                        if path == "/device/capsman/adopt":
+                            plan = C.build_adopt_ap_plan(
+                                api, cfg, ap_mac=flat.get("ap_mac", ""),
+                                ap_name=flat.get("ap_name", ""),
+                                driver_pref=router_driver)
+                            pusher_for(cfg, api).apply(
+                                plan, feature="capsman")
+                            note("capsman",
+                                 f"adopt AP {flat.get('ap_mac', '')}",
+                                 mode="apply")
+                            flash = "AP adopted"
+                        elif path == "/device/capsman/client-disconnect":
+                            client_id = flat.get("client_id", "")
+                            mac = flat.get("mac", "")
+                            C.disconnect_client(
+                                api, client_id=client_id, mac=mac,
+                                driver_pref=router_driver)
+                            note("capsman", f"disconnect client {mac or client_id}",
+                                 mode="apply")
+                            flash = "Client disconnected"
+                        elif path == "/device/capsman/client-unblock":
+                            mac = flat.get("mac", "")
+                            pusher = pusher_for(cfg, api)
+                            plan = C.unblock_client_plan(
+                                pusher, cfg, mac, driver_pref=router_driver)
+                            pusher.apply(plan, feature="capsman")
+                            store.unblock_mac(org, mac, device=device)
+                            note("capsman", f"unblock client {mac}",
+                                 mode="apply")
+                            flash = "Client unblocked"
+                        elif path == "/device/capsman/client-block":
+                            mac = flat.get("mac", "")
+                            reason = flat.get("reason", "")
+                            pusher = pusher_for(cfg, api)
+                            plan = C.block_client_plan(
+                                pusher, cfg, mac, reason=reason,
+                                driver_pref=router_driver)
+                            pusher.apply(plan, feature="capsman")
+                            # Remember the block only after the router agrees.
+                            # A failed apply leaves no local row for a later
+                            # sync to undo.
+                            store.block_mac(
+                                org, mac, device=device, reason=reason,
+                                blocked_by=actor)
+                            note("capsman", f"block client {mac}",
+                                 mode="apply")
+                            flash = "Client blocked"
+                        else:
+                            return self._not_found(user)
+                    except Exception as exc:  # noqa: BLE001 - show on the tab
+                        log.exception("capsman: %s on %s failed", path, device)
+                        return caps_page(
+                            error=problem(exc),
+                            live=live_view(api, router_driver) if api else None)
                     finally:
                         if api is not None and hasattr(api, "close"):
                             try:
                                 api.close()
                             except Exception:  # noqa: BLE001
                                 log.exception("capsman: close failed")
-                    return self._wifi_capsman_page(
-                        user, flash="Client unblocked")
-
-                if path not in ("/capsman/adopt", "/capsman/client-disconnect",
-                                "/capsman/client-block"):
-                    return self._not_found(user)
-                pair = target()
-                if pair is None:
-                    return self._wifi_capsman_page(
-                        user, error="Choose one of your company's routers.")
-                cfg, row, device = pair
-                driver = str(row.get("driver", "auto") or "auto")
-                api = None
-                try:
-                    api = _capsman_connect(cfg)
-                    if path == "/capsman/adopt":
-                        plan = C.build_adopt_ap_plan(
-                            api, cfg, ap_mac=flat.get("ap_mac", ""),
-                            ap_name=flat.get("ap_name", ""),
-                            driver_pref=driver)
-                        pusher_for(cfg, api, audit).apply(
-                            plan, feature="capsman")
-                        return self._wifi_capsman_page(
-                            user, flash="AP adopted")
-                    if path == "/capsman/client-disconnect":
-                        C.disconnect_client(
-                            api, client_id=flat.get("client_id", ""),
-                            mac=flat.get("mac", ""), driver_pref=driver)
-                        return self._wifi_capsman_page(
-                            user, flash="Client disconnected")
-                    mac = flat.get("mac", "")
-                    reason = flat.get("reason", "")
-                    pusher = pusher_for(cfg, api, audit)
-                    plan = C.block_client_plan(
-                        pusher, cfg, mac, reason=reason, driver_pref=driver)
-                    pusher.apply(plan, feature="capsman")
-                    # Remember the block only after the router accepted it;
-                    # otherwise the page and the device disagree after a
-                    # failed write and Sync All would undo the wrong thing.
-                    store.block_mac(org, mac, reason=reason, blocked_by=actor)
-                    return self._wifi_capsman_page(
-                        user, flash="Client blocked")
-                except Exception as exc:  # noqa: BLE001 - show it on the page
-                    log.exception("capsman: %s on %s failed", path, device)
-                    return caps_error(exc)
+                    return caps_page(flash=flash,
+                                     live=live_view(api, router_driver))
                 finally:
-                    if api is not None and hasattr(api, "close"):
-                        try:
-                            api.close()
-                        except Exception:  # noqa: BLE001
-                            log.exception("capsman: close failed")
+                    store.close()
             finally:
-                store.close()
-                if audit:
+                if audit is not None:
                     audit.close()
 
         def _same_org(self, identifier, user) -> bool:
