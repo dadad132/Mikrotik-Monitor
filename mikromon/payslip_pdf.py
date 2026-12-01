@@ -1,54 +1,45 @@
-"""The payslip as a PDF: what a settled invoice actually paid for.
+"""The payslip as a till-style receipt: what a settled invoice actually paid for.
 
-The receipt said "paid" and how much, but not which packet it bought or how
-long the account now runs. This is drawn from the very same values as the
-receipt (web_auth._invoice_data), alongside it in the payment email, in the
-same EasyMikroTik design: the vector mark, the fonts, the palette and the
-blue-to-sky rule all come from invoice_pdf so the two documents match.
+A narrow 80 mm slip, like the one a shop till prints, so it reads as proof of
+purchase rather than a second copy of the invoice. It is drawn from the very
+same values as the invoice (web_auth._invoice_data) and goes beside it in the
+payment email. It carries no pay link and no bank details, because either
+would read as "this is still owed" and invite somebody to pay twice. No VAT
+has been charged, and the slip says so.
 
-A payslip is a confirmation, not a bill: it carries no pay link and no bank
-details, because either would read as "this is still owed" and invite somebody
-to pay twice. No VAT has been charged, and the slip says so. reportlab is pure
-Python, so this needs nothing installed on the server beyond requirements.txt.
+Layout started from a Granite 4 Tiny draft (one canvas, centre/row/separator
+helpers) and was fixed by hand: one canvas, one page, height worked out from
+the content so nothing is cut off and no blank page is ever produced.
 """
 from __future__ import annotations
 
 import io
 import time
-from xml.sax.saxutils import escape
 
-from . import brand
-from .invoice_pdf import (BLUE, CREAM, GROUND, INK, LINE, MUTED, SKY,
-                          _font_names, _mark)
+from .invoice_pdf import INK, MUTED, _font_names, _mark
 
 
 def render(d: dict, *, payment_id: str = "",
            paid_until: float | None = None, sample: bool = False) -> bytes:
-    """A single-page A4 payment slip for one settled invoice's data."""
-    from reportlab.lib.colors import HexColor, white
-    from reportlab.lib.enums import TA_CENTER, TA_RIGHT
-    from reportlab.lib.pagesizes import A4
-    from reportlab.lib.styles import ParagraphStyle
+    """A single-page, 80 mm wide till receipt for one settled invoice."""
+    from reportlab.lib.colors import HexColor
     from reportlab.lib.units import mm
-    from reportlab.platypus import (Flowable, Paragraph, SimpleDocTemplate,
-                                    Spacer, Table, TableStyle)
+    from reportlab.lib.utils import simpleSplit
+    from reportlab.pdfgen import canvas
 
     reg, bold = _font_names()
-    ink, blue, muted = HexColor(INK), HexColor(BLUE), HexColor(MUTED)
-    W = A4[0] - 36 * mm
+    ink, muted, green = HexColor(INK), HexColor(MUTED), HexColor("#15803d")
+    WIDTH = 80 * mm
+    MARGIN = 4 * mm
+    INNER = WIDTH - 2 * MARGIN
 
-    def st(name, size=9.5, color=ink, font=reg, lead=None, **kw):
-        return ParagraphStyle(name, fontName=font, fontSize=size,
-                              leading=lead or size * 1.38, textColor=color,
-                              **kw)
-
-    def t(text):
-        return escape(str(text if text is not None else ""))
+    def s(v):
+        return str(v if v is not None else "")
 
     def money(v):
         return f"{d['sym']}{v:,.2f}"
 
-    pid = str(payment_id or "")
+    pid = s(payment_id)
     if pid.startswith("eft:"):
         method = "Bank Transfer (EFT)"
     elif pid:
@@ -63,219 +54,136 @@ def render(d: dict, *, payment_id: str = "",
                                  time.localtime(float(paid_until))).lstrip("0")
         except (TypeError, ValueError, OSError, OverflowError):
             when = ""
-    payslip_no = str(d["invoice_no"]).replace("EMT-", "PS-", 1)
+    slip_no = s(d["invoice_no"]).replace("EMT-", "PS-", 1)
 
-    def clip(value, limit=96):
-        """Party names are data, not a blank cheque for a second page."""
-        s = str(value if value is not None else "")
-        return s if len(s) <= limit else s[:limit - 3].rstrip() + "..."
+    # Build the slip as a list of drawing ops first, so the page height can be
+    # worked out from the content before the single canvas is created.
+    ops = []  # (kind, payload, line height)
 
-    body = st("body")
-    small = st("small", 8.5, muted)
-    eyebrow = st("eyebrow", 7.5, blue, bold)
-    who = st("who", 12.5, ink, bold)
-    right = st("right", 9, muted, alignment=TA_RIGHT)
+    def centre(text, font=reg, size=8, color=ink):
+        for part in simpleSplit(s(text), font, size, INNER) or [""]:
+            ops.append(("centre", (part, font, size, color), size * 1.35))
 
-    class Header(Flowable):
-        """Logo card left; PAID pill, PAYSLIP and its references right."""
+    def text(value, font=reg, size=7.5, color=ink):
+        for part in simpleSplit(s(value), font, size, INNER) or [""]:
+            ops.append(("left", (part, font, size, color), size * 1.35))
 
-        def wrap(self, aw, ah):
-            self.height = 34 * mm
-            return W, self.height
+    def fit(value, font=reg, size=6.5, color=muted, smallest=3.6):
+        """One line, shrunk to fit the slip, so a quoted note stays intact."""
+        value = s(value)
+        while size > smallest and _width(value, font, size) > INNER:
+            size -= 0.1
+        if _width(value, font, size) > INNER:
+            return text(value, font, smallest, color)
+        ops.append(("left", (value, font, size, color), max(size, 5) * 1.35))
 
-        def draw(self):
-            c = self.canv
-            c.setFillColor(HexColor(CREAM))
-            c.roundRect(0, self.height - 15 * mm, 50 * mm, 15 * mm, 3 * mm,
-                        stroke=0, fill=1)
-            _mark(c, 3 * mm, self.height - 13.5 * mm, 12 * mm)
-            c.setFillColor(HexColor(brand.INK))
-            c.setFont(reg, 12)
-            c.drawString(16.5 * mm, self.height - 9.3 * mm, "Easy")
-            c.setFont(bold, 12)
-            c.drawString(16.5 * mm + c.stringWidth("Easy", reg, 12),
-                         self.height - 9.3 * mm, "MikroTik")
-            label = "SAMPLE \u00b7 PAID" if sample else "PAID"
-            c.setFont(bold, 7.5)
-            pw = c.stringWidth(label, bold, 7.5) + 6 * mm
-            c.setFillColor(HexColor("#dcfce7"))
-            c.roundRect(W - pw, self.height - 6 * mm, pw, 6 * mm, 1.2 * mm,
-                        stroke=0, fill=1)
-            c.setFillColor(HexColor("#15803d"))
-            c.drawRightString(W - 3 * mm, self.height - 4.1 * mm, label)
-            c.setFillColor(ink)
-            c.setFont(bold, 26)
-            c.drawRightString(W, self.height - 16.5 * mm, "PAYSLIP")
-            c.setFont(reg, 9)
-            c.setFillColor(muted)
-            c.drawRightString(W, self.height - 20.5 * mm,
-                              "Payment Confirmation")
-            y = self.height - 23.5 * mm
-            for k, v in (("Payslip #:", payslip_no),
-                         ("Invoice #:", d["invoice_no"]),
-                         ("Payment Date:", d["paid_on"])):
-                c.setFont(reg, 8.5)
-                c.setFillColor(muted)
-                c.drawRightString(W, y, str(v))
-                c.setFont(bold, 8.5)
-                c.setFillColor(ink)
-                c.drawRightString(W - c.stringWidth(str(v), reg, 8.5)
-                                  - 1.5 * mm, y, k)
-                y -= 3.8 * mm
+    def row(label, value, font=reg, size=7.5, color=ink):
+        value = s(value)
+        lw = _width(label + "  ", bold, size)
+        parts = simpleSplit(value, font, size, INNER - lw) or [""]
+        ops.append(("row", (label, parts[0], font, size, color), size * 1.4))
+        for extra in parts[1:]:
+            ops.append(("right", (extra, font, size, color), size * 1.4))
 
-    class Rule(Flowable):
-        """The blue-to-sky rule under the title block."""
+    def separator(dashed=True):
+        ops.append(("rule", dashed, 3.2 * mm))
 
-        def wrap(self, aw, ah):
-            return W, 4 * mm
+    def gap(h=1.5 * mm):
+        ops.append(("gap", None, h))
 
-        def draw(self):
-            c = self.canv
-            c.saveState()
-            p = c.beginPath()
-            p.roundRect(0, 1.5 * mm, W, 1.4 * mm, 0.7 * mm)
-            c.clipPath(p, stroke=0, fill=0)
-            c.linearGradient(0, 0, W, 0, (blue, HexColor(SKY)), extend=False)
-            c.restoreState()
+    def _width(t, font, size):
+        from reportlab.pdfbase.pdfmetrics import stringWidth
+        return stringWidth(t, font, size)
 
-    def card(title, name, lines):
-        rows = [[Paragraph(t(title).upper(), eyebrow)],
-                [Paragraph(t(name), who)]]
-        rows += [[Paragraph(line, small)] for line in lines]
-        tbl = Table(rows, colWidths=[(W - 6 * mm) / 2 - 1])
-        tbl.setStyle(TableStyle([
-            ("BOX", (0, 0), (-1, -1), 0.8, HexColor(LINE)),
-            ("LEFTPADDING", (0, 0), (-1, -1), 5 * mm),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 5 * mm),
-            ("TOPPADDING", (0, 0), (-1, 0), 4.5 * mm),
-            ("TOPPADDING", (0, 1), (-1, -1), 0.6 * mm),
-            ("BOTTOMPADDING", (0, -1), (-1, -1), 4.5 * mm),
-            ("BOTTOMPADDING", (0, 0), (-1, -2), 0.6 * mm),
-        ]))
-        return tbl
-
-    def bits(pairs):
-        return [f"<font name='{bold}' color='{INK}'>{t(k)}:</font> {t(clip(v))}"
-                for k, v in pairs]
-
-    parties = Table([[
-        card("Paid to", clip(d["seller_name"]),
-             [t(clip(d["seller_tagline"]))] + bits(d["seller_bits"])),
-        card("Paid by", clip(d["company"]), bits(d["client_bits"]))]],
-        colWidths=[W / 2, W / 2])
-    parties.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING", (0, 0), (0, 0), 3 * mm),
-        ("LEFTPADDING", (1, 0), (1, 0), 3 * mm),
-        ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
-
-    label_style = st("label", 9.5, muted)
-
-    def field(key, value):
-        return [Paragraph(f"<font name='{bold}' color='{INK}'>{t(key)}:"
-                          f"</font>", body),
-                Paragraph(t(value), body)]
-
-    detail_rows = [
-        [Paragraph("PAYMENT DETAILS", eyebrow), ""],
-        field("Invoice Reference", d["invoice_no"]),
-        [Paragraph("<font name='" + bold + "' color='" + INK +
-                   "'>Service / Packet:</font>", body),
-         [Paragraph(t(d["item"]), st("service", 9.5, ink, bold)),
-          Spacer(1, 1 * mm), Paragraph(t(d["item_detail"]), small)]],
-        field("Payment Method", method),
-    ]
+    ops.append(("mark", None, 12 * mm))
+    centre(d["seller_name"], bold, 10)
+    if d.get("seller_tagline"):
+        centre(d["seller_tagline"], reg, 6.5, muted)
+    for k, v in d.get("seller_bits") or []:
+        centre(f"{k}: {v}", reg, 6.5, muted)
+    separator(False)
+    centre("SAMPLE \u00b7 PAYSLIP" if sample else "PAYSLIP", bold, 12)
+    centre("Payment Confirmation", reg, 7, muted)
+    gap()
+    row("Payslip #", slip_no)
+    row("Invoice #", d["invoice_no"])
+    row("Payment Date", d["paid_on"])
+    row("Customer", d["company"])
+    row("Account Ref", d["reference"])
+    separator()
+    text(d["item"], bold, 8)
+    if d.get("item_detail"):
+        text(d["item_detail"], reg, 6.5, muted)
+    gap()
+    row("Amount Paid", money(d["total"]), bold, 10)
+    row("Currency", d["currency"])
+    row("Balance Due", money(0))
+    row("Status", "PAID IN FULL", bold, 8, green)
+    separator()
+    row("Payment Method", method)
     if pid:
-        detail_rows.append(field("Transaction / Payment ID", pid))
-    detail_rows.append(field("Account Reference", d["reference"]))
+        row("Payment ID", pid)
     if when:
-        detail_rows.append(field("Paid Up Until", when))
-    tot_w = 62 * mm
-    details = Table(detail_rows, colWidths=[W - tot_w - 6 * mm, tot_w + 6 * mm])
-    details.setStyle(TableStyle([
-        ("SPAN", (0, 0), (-1, 0)),
-        ("BACKGROUND", (0, 0), (-1, 0), HexColor(GROUND)),
-        ("LINEBELOW", (0, 0), (-1, 0), 1.2, blue),
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 3 * mm),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 3 * mm),
-        ("TOPPADDING", (0, 0), (-1, -1), 2.6 * mm),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.6 * mm)]))
+        row("Paid Up Until", when)
+    if d.get("fx_note"):
+        gap()
+        fit(d["fx_note"], reg, 6.5, muted)
+    separator()
+    centre("No VAT has been charged.", reg, 7)
+    centre("This slip confirms payment in full.", reg, 7)
+    if d.get("support_email"):
+        centre(f"Questions: {d['support_email']}", reg, 6.5, muted)
+    gap()
+    centre("*** PAID ***", bold, 9, green)
+    centre("Thank you", reg, 7, muted)
 
-    grand = st("grand", 17, blue, bold, alignment=TA_RIGHT, lead=21)
-    totals_rows = [
-        [Paragraph("Amount Paid", label_style),
-         Paragraph(t(money(d["total"])), grand)],
-        [Paragraph("Currency", small), Paragraph(t(d["currency"]), right)],
-        [Paragraph("Balance Due", label_style),
-         Paragraph(t(money(0)), right)],
-        [Paragraph("Status", label_style),
-         Paragraph("PAID IN FULL",
-                   st("paid", 10, HexColor("#15803d"), bold,
-                      alignment=TA_RIGHT))],
-    ]
-    totals = Table(totals_rows, colWidths=[tot_w * 0.48, tot_w * 0.52])
-    totals.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), HexColor(GROUND)),
-        ("LINEABOVE", (0, 1), (-1, 1), 1.6, blue),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4 * mm),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4 * mm),
-        ("TOPPADDING", (0, 0), (-1, 0), 4 * mm),
-        ("BOTTOMPADDING", (0, 0), (-1, 0), 3.5 * mm),
-        ("TOPPADDING", (0, 1), (-1, -1), 2.4 * mm),
-        ("BOTTOMPADDING", (0, -1), (-1, -1), 4 * mm)]))
-
-    summary = Table([[details, totals]], colWidths=[W - tot_w, tot_w])
-    summary.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING", (0, 0), (0, 0), 6 * mm),
-        ("RIGHTPADDING", (1, 0), (1, 0), 0)]))
-
-    notes_rows = [[Paragraph("CONFIRMATION", eyebrow)],
-                  [Paragraph("This payslip confirms payment in full for the "
-                             "invoice above.", body)],
-                  [Paragraph("No VAT has been charged.", body)]]
-    if d["support_email"]:
-        notes_rows.append([Paragraph(
-            f"Questions: {t(d['support_email'])}.", small)])
-    notes = Table(notes_rows, colWidths=[W])
-    notes.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), HexColor(GROUND)),
-        ("LINEBEFORE", (0, 0), (0, -1), 2.4, blue),
-        ("LEFTPADDING", (0, 0), (-1, -1), 5 * mm),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 5 * mm),
-        ("TOPPADDING", (0, 0), (0, 0), 3.6 * mm),
-        ("BOTTOMPADDING", (0, 0), (0, -2), 0.6 * mm),
-        ("TOPPADDING", (0, 1), (-1, -1), 0.6 * mm),
-        ("BOTTOMPADDING", (0, -1), (-1, -1), 3.6 * mm)]))
-
+    height = 2 * MARGIN + sum(h for _, _, h in ops)
     out = io.BytesIO()
-    doc = SimpleDocTemplate(
-        out, pagesize=A4, leftMargin=18 * mm, rightMargin=18 * mm,
-        topMargin=16 * mm, bottomMargin=16 * mm,
-        title=f"Payslip {d['invoice_no']}", author=d["seller_name"],
-        subject=f"Payment confirmation for {d['company']}")
+    # Left uncompressed: a till slip is tiny, and plain streams keep its text
+    # searchable and the file comfortably above an empty-page size.
+    c = canvas.Canvas(out, pagesize=(WIDTH, height), pageCompression=0)
+    c.setTitle(f"Payslip {d['invoice_no']}")
+    c.setAuthor(s(d["seller_name"]))
+    c.setSubject(f"Payment confirmation for {d['company']}")
 
-    def page_foot(c, _doc):
-        c.saveState()
-        c.setFont(reg, 8)
-        c.setFillColor(HexColor("#94a3b8"))
-        c.drawCentredString(A4[0] / 2, 10 * mm,
-                            "EasyMikroTik \u2022 Automated RouterOS & Network "
-                            "Infrastructure Solutions \u2022 "
-                            "https://easymikrotik.com")
-        c.restoreState()
-
-    flow = [Header(), Rule(), Spacer(1, 3 * mm), parties,
-            Spacer(1, 5 * mm), summary, Spacer(1, 3 * mm)]
-    if d["fx_note"]:
-        flow += [Paragraph(t(d["fx_note"]), st("fx", 8.5, muted)),
-                 Spacer(1, 3 * mm)]
-    flow.append(notes)
-    doc.build(flow, onFirstPage=page_foot, onLaterPages=page_foot)
+    y = height - MARGIN
+    for kind, p, h in ops:
+        y -= h
+        if kind == "mark":
+            _mark(c, (WIDTH - 10 * mm) / 2, y + 1 * mm, 10 * mm)
+        elif kind == "centre":
+            t, font, size, color = p
+            c.setFont(font, size)
+            c.setFillColor(color)
+            c.drawCentredString(WIDTH / 2, y, t)
+        elif kind == "left":
+            t, font, size, color = p
+            c.setFont(font, size)
+            c.setFillColor(color)
+            c.drawString(MARGIN, y, t)
+        elif kind == "right":
+            t, font, size, color = p
+            c.setFont(font, size)
+            c.setFillColor(color)
+            c.drawRightString(WIDTH - MARGIN, y, t)
+        elif kind == "row":
+            label, t, font, size, color = p
+            c.setFont(bold, size)
+            c.setFillColor(ink)
+            c.drawString(MARGIN, y, label)
+            c.setFont(font, size)
+            c.setFillColor(color)
+            c.drawRightString(WIDTH - MARGIN, y, t)
+        elif kind == "rule":
+            c.saveState()
+            c.setStrokeColor(muted)
+            c.setLineWidth(0.5)
+            if p:
+                c.setDash(2, 1.5)
+            c.line(MARGIN, y + h / 2, WIDTH - MARGIN, y + h / 2)
+            c.restoreState()
+    c.showPage()
+    c.save()
     return out.getvalue()
 
 
