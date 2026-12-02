@@ -76,9 +76,12 @@ def _region_banner(has_regions: bool, go: str) -> str:
             if has_regions else "")
 
 
-def _render_login(error: str = "", has_regions: bool = False) -> str:
+def _render_login(error: str = "", has_regions: bool = False,
+                  notice: str = "") -> str:
     msg = (f'<p role="alert" style="color:var(--danger-text);margin-top:0">{esc(error)}</p>'
-           if error else "")
+           if error else
+           f'<p style="color:var(--success-text);margin-top:0">{esc(notice)}</p>'
+           if notice else "")
     return _auth_page("Sign in",
             f'{_region_banner(has_regions, "login")}'
             f'<h1 style="margin-top:0">Sign in</h1>{msg}'
@@ -91,10 +94,71 @@ def _render_login(error: str = "", has_regions: bool = False) -> str:
             f'<p><input name="password" type="password" aria-label="Password" '
             f'placeholder="Password" autocomplete="current-password" '
             f'style="width:100%"></p>'
+            f'<p class="muted" style="margin:-6px 0 12px;font-size:12px;'
+            f'text-align:right">'
+            f'<a href="/forgot">Forgot password?</a></p>'
             f'<button class="btn" type="submit" style="width:100%">Sign in</button>'
             f'</form>'
             f'<p class="muted" style="margin:14px 0 0;text-align:center">'
             f'New here? <a href="/signup">Create a company account</a></p>')
+
+
+def _render_forgot(error: str = "", email: str = "") -> str:
+    msg = (f'<p role="alert" style="color:var(--danger-text);margin-top:0">'
+           f'{esc(error)}</p>' if error else "")
+    return _auth_page("Forgot password",
+            f'<h1 style="margin-top:0">Forgot password?</h1>'
+            f'<p class="muted" style="margin-top:0">Enter the email address '
+            f'on your account. If we have an account for it, we will send a '
+            f'link to set a new password.</p>{msg}'
+            f'<form method="POST" action="/forgot">'
+            f'<p><input name="email" type="email" aria-label="Email" '
+            f'placeholder="Email" autocomplete="username" value="{esc(email)}" '
+            f'autofocus style="width:100%"></p>'
+            f'<button class="btn" type="submit" style="width:100%">'
+            f'Send reset link</button></form>'
+            f'<p class="muted" style="margin:14px 0 0;text-align:center">'
+            f'<a href="/login">Back to sign in</a></p>')
+
+
+def _render_forgot_sent() -> str:
+    return _auth_page("Forgot password",
+            '<h1 style="margin-top:0">Check your email</h1>'
+            '<p class="muted" style="margin-top:0">If an account exists for '
+            'that address, we have sent a link to reset the password. It '
+            'works for one hour. Not there after a minute? Check your spam '
+            'or junk folder.</p>'
+            '<p class="muted" style="margin:14px 0 0;text-align:center">'
+            '<a href="/login">Back to sign in</a></p>')
+
+
+def _render_forgot_reset(token: str, error: str = "") -> str:
+    msg = (f'<p role="alert" style="color:var(--danger-text);margin-top:0">'
+           f'{esc(error)}</p>' if error else "")
+    return _auth_page("Set a new password",
+            f'<h1 style="margin-top:0">Set a new password</h1>{msg}'
+            f'<form method="POST" action="/forgot/reset">'
+            f'<input type="hidden" name="t" value="{esc(token)}">'
+            f'<p><input name="password" type="password" aria-label="New password" '
+            f'placeholder="New password (min 6 characters)" '
+            f'autocomplete="new-password" autofocus style="width:100%"></p>'
+            f'<p><input name="confirm" type="password" '
+            f'aria-label="Confirm password" placeholder="Confirm password" '
+            f'autocomplete="new-password" style="width:100%"></p>'
+            f'<button class="btn" type="submit" style="width:100%">'
+            f'Set password</button></form>'
+            f'<p class="muted" style="margin:14px 0 0;text-align:center">'
+            f'<a href="/forgot">Ask for a new link</a></p>')
+
+
+def _render_forgot_invalid() -> str:
+    return _auth_page("Set a new password",
+            '<h1 style="margin-top:0">That link has expired</h1>'
+            '<p class="muted" style="margin-top:0">The reset link is not '
+            'valid any more. It may have been used already, or it may have '
+            'run out. Ask for a new one and try again.</p>'
+            '<p class="muted" style="margin:14px 0 0;text-align:center">'
+            '<a href="/forgot">Forgot password?</a></p>')
 
 
 def _render_login_2fa(pending: str, error: str = "") -> str:

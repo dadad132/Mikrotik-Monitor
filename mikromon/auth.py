@@ -83,6 +83,17 @@ OTP_MAX_SENDS_PER_HOUR = 5
 # are a handful a day, so these only ever stop a flood.
 OTP_MAX_SENDS_ALL_PER_HOUR = 30
 OTP_MAX_SENDS_ALL_PER_DAY = 150
+# Resetting a forgotten password: a link emailed to the address, how long
+# it lasts, and how often one address (or the whole site) can be sent one.
+# Same numbers as the sign-up codes, on their own tables, so a flood of
+# reset requests cannot starve sign-ups and the other way around.
+RESET_TTL = 60 * 60
+RESET_MAX_SENDS_PER_HOUR = 5
+RESET_MAX_SENDS_ALL_PER_HOUR = 30
+RESET_MAX_SENDS_ALL_PER_DAY = 150
+# One machine asking for resets for many accounts.
+RESET_IP_MAX = 30
+RESET_IP_WINDOW = 900
 # "Still on the backup line" reminders: the choices offered, and the default
 # for a company that never picked one.
 BACKUP_REMINDER_CHOICES = (0, 1, 2, 4, 8, 12)
@@ -244,6 +255,7 @@ class AuthStore:
             "CREATE TABLE IF NOT EXISTS platform_settings ("
             "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self._pending_tables()
+        self._password_reset_tables()
         self.db.commit()
         self._seal_settings()
 
@@ -977,6 +989,148 @@ class AuthStore:
                  if k not in ("company", "phone", "salt", "pw_hash",
                               "iterations")}
         return org_id, email, extra
+
+    # ----- resetting a forgotten password ----------------------------------
+    #
+    # A link goes to the email on the account. The raw token is only in
+    # that email; this table keeps a hash, and the token works once, for
+    # an hour. The web page always gives the same answer whether the
+    # address is on an account or not, so a stranger cannot probe for
+    # who has signed up.
+    def _password_reset_tables(self) -> None:
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS password_reset_tokens ("
+            "token_hash TEXT PRIMARY KEY, user_id INTEGER NOT NULL, "
+            "email TEXT NOT NULL, created REAL NOT NULL, "
+            "expires REAL NOT NULL)")
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS password_reset_sents ("
+            "email TEXT NOT NULL, ip TEXT, ts REAL NOT NULL)")
+
+    @staticmethod
+    def _reset_token_hash(token: str) -> str:
+        return hmac.new(b"password-reset", (token or "").encode(),
+                        hashlib.sha256).hexdigest()
+
+    def _reset_sends_last_hour(self, email: str, now: float) -> int:
+        return self.db.execute(
+            "SELECT COUNT(*) FROM password_reset_sents "
+            "WHERE email=? AND ts>?",
+            (email, now - 3600)).fetchone()[0]
+
+    def _reset_ip_sends(self, ip: str, now: float) -> int:
+        if not ip:
+            return 0
+        return self.db.execute(
+            "SELECT COUNT(*) FROM password_reset_sents "
+            "WHERE ip=? AND ts>?",
+            (ip, now - RESET_IP_WINDOW)).fetchone()[0]
+
+    def _reset_over_budget(self, email: str, now: float, ip: str = "") -> bool:
+        if self._reset_sends_last_hour(email, now) >= RESET_MAX_SENDS_PER_HOUR:
+            return True
+        if ip and self._reset_ip_sends(ip, now) >= RESET_IP_MAX:
+            return True
+        hour, day = self.db.execute(
+            "SELECT SUM(ts > ?), COUNT(*) FROM password_reset_sents "
+            "WHERE ts > ?",
+            (now - 3600, now - 86400)).fetchone()
+        return ((hour or 0) >= RESET_MAX_SENDS_ALL_PER_HOUR
+                or (day or 0) >= RESET_MAX_SENDS_ALL_PER_DAY)
+
+    def _user_by_email(self, email: str):
+        """The account whose email is `email`, or None. A legacy username
+        is not accepted: a reset is emailed, and a username has nowhere
+        to send one."""
+        email = _norm_email(email)
+        if not email or not _EMAIL_RE.match(email):
+            return None
+        row = self.db.execute(
+            "SELECT id, username, email FROM users WHERE lower(email)=?",
+            (email,)).fetchone()
+        if not row:
+            return None
+        return {"id": row[0], "username": row[1], "email": row[2],
+                "login": row[2] or row[1]}
+
+    def start_password_reset(self, email: str, now: float | None = None,
+                             ip: str = "") -> tuple:
+        """Start a reset for `email` if an account has it. Returns
+        (raw_token, user) when a mail should go out, or (None, None)
+        otherwise — unknown address, over budget, or a bad address all
+        look the same to the caller, so the web page cannot tell them
+        apart. The raw token goes ONLY in the email."""
+        now = now if now is not None else time.time()
+        email = _norm_email(email)
+        # Same work as hashing a password, so a miss is not faster than a hit.
+        hash_password("timing")
+        if not email or not _EMAIL_RE.match(email):
+            return None, None
+        if self._reset_over_budget(email, now, ip):
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "password reset: too many requests for %s (ip %s)",
+                email, ip or "-")
+            return None, None
+        user = self._user_by_email(email)
+        if not user:
+            return None, None
+        token = secrets.token_urlsafe(32)
+        token_hash = self._reset_token_hash(token)
+        with self._lock:
+            self.db.execute(
+                "DELETE FROM password_reset_tokens WHERE expires<? OR user_id=?",
+                (now, user["id"]))
+            self.db.execute(
+                "INSERT INTO password_reset_tokens "
+                "(token_hash, user_id, email, created, expires) "
+                "VALUES (?,?,?,?,?)",
+                (token_hash, user["id"], email, now, now + RESET_TTL))
+            self.db.execute(
+                "INSERT INTO password_reset_sents (email, ip, ts) VALUES (?,?,?)",
+                (email, ip or "", now))
+            self.db.commit()
+        return token, user
+
+    def pending_password_reset(self, token: str, now: float | None = None):
+        """The waiting reset for `token`, or None when there is none or
+        it has expired."""
+        now = now if now is not None else time.time()
+        row = self.db.execute(
+            "SELECT user_id, email, expires FROM "
+            "password_reset_tokens WHERE token_hash=?",
+            (self._reset_token_hash(token),)).fetchone()
+        if not row or row[2] < now:
+            return None
+        return {"user_id": row[0], "email": row[1], "expires": row[2]}
+
+    def drop_password_reset(self, token: str) -> None:
+        with self._lock:
+            self.db.execute(
+                "DELETE FROM password_reset_tokens WHERE token_hash=?",
+                (self._reset_token_hash(token),))
+            self.db.commit()
+
+    def reset_password_with_token(self, token: str, new_password: str,
+                                  now: float | None = None) -> str:
+        """Set a new password if `token` is still valid, then drop it.
+        Returns the login identifier. Raises AuthError if the link is
+        no good or the password is too short."""
+        now = now if now is not None else time.time()
+        pending = self.pending_password_reset(token, now)
+        if pending is None:
+            raise AuthError("That reset link has expired. Please ask "
+                            "for a new one.")
+        ident = pending["email"]
+        # set_password raises if the password is too short; the token
+        # is left in place so a typo is not a dead link.
+        self.set_password(ident, new_password)
+        with self._lock:
+            self.db.execute(
+                "DELETE FROM password_reset_tokens WHERE user_id=?",
+                (pending["user_id"],))
+            self.db.commit()
+        return ident
 
     def org(self, org_id: int) -> dict | None:
         try:

@@ -53,6 +53,8 @@ from .web_auth import (
     _render_login_2fa, _render_2fa_setup, _render_recovery_codes,
     _two_factor_why,
     _render_login, _render_signup, _render_account,
+    _render_forgot, _render_forgot_sent, _render_forgot_reset,
+    _render_forgot_invalid,
     _render_admin, _render_guide,
     _render_billing, _render_locked, _grace_banner_html,
     _render_invoice,
@@ -3881,6 +3883,49 @@ def _send_signup_code(smtp_cfg, to: str, code: str, company: str) -> None:
 
     from .notify.org_email import _smtp_send
     subject, text, html = _signup_code_email(code, company)
+    msg = EmailMessage()
+    msg["Subject"] = subject
+    msg["From"] = smtp_cfg.from_addr
+    msg["To"] = to
+    msg.set_content(text)
+    msg.add_alternative(html, subtype="html")
+    _smtp_send(smtp_cfg, msg)
+
+
+def _password_reset_email(reset_url: str) -> tuple:
+    """(subject, text, html) of the email carrying a password-reset link."""
+    from html import escape
+
+    from .auth import RESET_TTL
+    from .brand import BRAND
+    mins = RESET_TTL // 60
+    subject = f"Reset your {BRAND} password"
+    text = (f"Hello,\n\n"
+            f"Someone (hopefully you) asked to reset the password on this "
+            f"{BRAND} account.\n\n"
+            f"Set a new password: {reset_url}\n\n"
+            f"The link works for {mins} minutes.\n\n"
+            f"If you did not ask for this, ignore this email -- your "
+            f"password stays the same.\n")
+    html = (f'<div style="font-family:Segoe UI,Arial,sans-serif;font-size:14px;'
+            f'color:#0f172a">'
+            f'<p>Someone (hopefully you) asked to reset the password on this '
+            f'{BRAND} account.</p>'
+            f'<p><a href="{escape(reset_url)}">Set a new password</a></p>'
+            f'<p>The link works for {mins} minutes.</p>'
+            f'<p style="color:#64748b;font-size:12px">If you did not ask for '
+            f'this, ignore this email &mdash; your password stays the same.'
+            f'</p></div>')
+    return subject, text, html
+
+
+def _send_password_reset(smtp_cfg, to: str, reset_url: str) -> None:
+    """Email a password-reset link. Raises if it could not be sent, so
+    the form can say so rather than leave a link that never arrived."""
+    from email.message import EmailMessage
+
+    from .notify.org_email import _smtp_send
+    subject, text, html = _password_reset_email(reset_url)
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = smtp_cfg.from_addr
@@ -9762,20 +9807,45 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     return self._redirect("/dashboard")
                 return self._signup_verify_page(url.query)
             # With no accounts yet, send first-time visitors to sign up.
-            if auth.count_users() == 0 and path not in ("/login",):
+            if auth.count_users() == 0 and path not in (
+                    "/login", "/forgot", "/forgot/reset"):
                 return self._redirect("/signup")
 
+            if path == "/forgot":
+                if self._session():
+                    return self._redirect("/dashboard")
+                err = parse_qs(url.query).get("error", [""])[0]
+                return self._send(200, _render_forgot(err),
+                    "text/html; charset=utf-8",
+                    {"Cache-Control": "no-store"})
+            if path == "/forgot/reset":
+                if self._session():
+                    return self._redirect("/dashboard")
+                t = parse_qs(url.query).get("t", [""])[0]
+                if not t or auth.pending_password_reset(t) is None:
+                    return self._send(200, _render_forgot_invalid(),
+                        "text/html; charset=utf-8",
+                        {"Referrer-Policy": "no-referrer",
+                         "Cache-Control": "no-store"})
+                return self._send(200, _render_forgot_reset(t),
+                    "text/html; charset=utf-8",
+                    {"Referrer-Policy": "no-referrer",
+                     "Cache-Control": "no-store"})
             if path == "/login":
                 if self._session():
                     return self._redirect("/dashboard")
+                q = parse_qs(url.query)
                 err = {"1": "Invalid email or password.",
                        "2": "That sign-in took too long. Enter your password "
                             "again.",
                        "3": "Too many wrong codes. Enter your password "
                             "again."}.get(
-                    parse_qs(url.query).get("error", [""])[0], "")
+                    q.get("error", [""])[0], "")
+                notice = ("Your password has been updated. Sign in with "
+                          "the new one."
+                          if q.get("reset", [""])[0] == "1" else "")
                 return self._send(200, _render_login(
-                    err, has_regions=bool(auth.get_regions())),
+                    err, has_regions=bool(auth.get_regions()), notice=notice),
                     "text/html; charset=utf-8")
             if path == "/logout":
                 sessions.destroy(self._token())
@@ -16186,6 +16256,10 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._post_signup_verify()
             if path == "/signup/resend":
                 return self._post_signup_resend()
+            if path == "/forgot":
+                return self._post_forgot()
+            if path == "/forgot/reset":
+                return self._post_forgot_reset()
             if path == "/login":
                 return self._post_login()
             if path == "/login/2fa":
@@ -18016,6 +18090,88 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             import threading
             threading.Thread(target=send, name="mikromon-new-login",
                              daemon=True).start()
+
+        def _post_forgot(self):
+            """Email a reset link, or say we did, without revealing whether
+            the address is on an account."""
+            from .auth import AuthError
+            flat, _ = self._form()
+            email = (flat.get("email") or "").strip()
+            smtp = self._signup_smtp()
+            if smtp is None:
+                return self._send(200, _render_forgot(
+                    "Password reset is paused for a moment: we cannot send "
+                    "email yet. Please try again later."),
+                    "text/html; charset=utf-8",
+                    {"Cache-Control": "no-store"})
+            try:
+                token, user = auth.start_password_reset(
+                    email, ip=self._client_address())
+            except AuthError:
+                token, user = None, None
+            if token and user and user.get("email"):
+                base = (_public_base(auth) or self._request_base()).rstrip("/")
+                reset_url = base + "/forgot/reset?t=" + quote(token, safe="")
+                try:
+                    _send_password_reset(smtp, user["email"], reset_url)
+                except Exception:  # noqa: BLE001
+                    log.exception("password reset: could not send mail to %s",
+                                  user["email"])
+                    auth.drop_password_reset(token)
+                    return self._send(200, _render_forgot(
+                        "We could not send email just now. Please try again "
+                        "later."),
+                        "text/html; charset=utf-8",
+                        {"Cache-Control": "no-store"})
+            return self._send(200, _render_forgot_sent(),
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"})
+
+        def _post_forgot_reset(self):
+            """Set a new password from a reset link, then send the person
+            to sign in. No session is created here, so two-factor
+            sign-in still applies on the next login."""
+            from .auth import AuthError
+            flat, _ = self._form()
+            token = flat.get("t", "")
+            new_pw = flat.get("password", "")
+            confirm = flat.get("confirm", "")
+            if auth.pending_password_reset(token) is None:
+                time.sleep(0.5)
+                return self._send(200, _render_forgot_invalid(),
+                    "text/html; charset=utf-8",
+                    {"Referrer-Policy": "no-referrer",
+                     "Cache-Control": "no-store"})
+            if new_pw != confirm:
+                return self._send(200, _render_forgot_reset(
+                    token, "The two passwords do not match."),
+                    "text/html; charset=utf-8",
+                    {"Referrer-Policy": "no-referrer",
+                     "Cache-Control": "no-store"})
+            try:
+                ident = auth.reset_password_with_token(token, new_pw)
+            except AuthError as exc:
+                if auth.pending_password_reset(token) is None:
+                    time.sleep(0.5)
+                    return self._send(200, _render_forgot_invalid(),
+                        "text/html; charset=utf-8",
+                        {"Referrer-Policy": "no-referrer",
+                         "Cache-Control": "no-store"})
+                return self._send(200, _render_forgot_reset(
+                    token, str(exc)),
+                    "text/html; charset=utf-8",
+                    {"Referrer-Policy": "no-referrer",
+                     "Cache-Control": "no-store"})
+            user = auth.get_user(ident)
+            names = {ident}
+            if user:
+                names.update({user.get("email"), user.get("username"),
+                              user.get("login")})
+            ended = sessions.destroy_others(names, keep="")
+            if ended:
+                log.info("password reset for %s: signed out of %d "
+                         "session(s)", ident, ended)
+            return self._redirect("/login?reset=1")
 
         def _post_login(self):
             flat, _ = self._form()
