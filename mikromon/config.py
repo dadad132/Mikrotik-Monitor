@@ -223,12 +223,14 @@ class AppConfig:
                                       # gets alerted then. 0 disables this.
     smtp: SmtpConfig | None = None
     outbox_dir: str | None = None  # if set, also write alert digests as .eml/.html
+    telegram: object = None  # notify.telegram.TelegramConfig; Platform admin overrides it
     metrics_db: str | None = None  # if set, record time-series to this SQLite file
     metrics_retention_days: int = 30
     web_host: str = "127.0.0.1"
     web_port: int = 8080
     auth_db: str | None = None      # if set, the dashboard requires login
     web_secure_cookies: bool = False  # set True when serving behind HTTPS
+    web_provision_fetch_insecure: bool = False  # check-certificate=no in the one-line install (self-signed HTTPS only)
     web_domain: str = ""            # the dashboard's own domain (web.domain)
     metrics_token: str | None = None  # bearer/query token for Prometheus scraping
     devices_db: str | None = None   # if set, devices are managed in the dashboard
@@ -278,6 +280,11 @@ def _wan_links(wan_raw: dict) -> list:
         if ep.configured:
             out.append(ep)
     return out
+
+
+def _telegram(block):
+    from .notify.telegram import parse_telegram
+    return parse_telegram(block)
 
 
 def load_config(path: str) -> AppConfig:
@@ -338,11 +345,13 @@ def load_config(path: str) -> AppConfig:
         startup_grace_minutes=int(raw.get("startup_grace_minutes", 20)),
         smtp=smtp,
         outbox_dir=raw.get("outbox_dir") or None,
+        telegram=_telegram(raw.get("telegram")),
         metrics_db=raw.get("metrics_db") or None,
         metrics_retention_days=int(raw.get("metrics_retention_days", 30)),
         web_host=str((raw.get("web") or {}).get("host", "127.0.0.1")),
         web_port=int((raw.get("web") or {}).get("port", 8080)),
         web_secure_cookies=bool((raw.get("web") or {}).get("secure_cookies", False)),
+        web_provision_fetch_insecure=bool((raw.get("web") or {}).get("provision_fetch_insecure", False)),
         web_domain=str((raw.get("web") or {}).get("domain") or "").strip(),
         metrics_token=(raw.get("web") or {}).get("metrics_token") or None,
         auth_db=raw.get("auth_db") or None,

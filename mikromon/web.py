@@ -36,6 +36,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import guide_tabs
+from . import provision_link as _prov_link
+from . import web_telegram as _web_telegram
+from .push import nat as _nat
 from .auth import AuthStore
 from .config import DEFAULT_CHECKS
 from .metrics import MetricsStore
@@ -2323,7 +2326,7 @@ def _render_dashboard(store, state, user=None, allowed=None, csrf="",
 # Flat tabs on the device bar.
 _DEVICE_TABS = ["Overview", "Provision", "Routes", "WAN", "Wi-Fi",
                 "Guest Wi-Fi", "Security", "DNS", "Queues",
-                "Port forwarding", "VPN", "Scripts"]
+                "Port forwarding", "NAT", "VPN", "Scripts"]
 _MAINT_ITEMS = [("Update", "update"), ("Backups", "backups"),
                 ("Departments", "departments"),
                 ("Extra WireGuard", "wgextra"),
@@ -2336,6 +2339,7 @@ _LIVE_TABS = {"Overview": "", "Provision": "provision",
               "Security": "security", "Restrict access": "harden",
               "DNS": "nextdns",
               "Queues": "qos", "QoS": "qos", "Port forwarding": "portfwd",
+              "NAT": "nat",
               "Interfaces": "interfaces", "Remote access": "remote",
               "VPN": "tunnel", "Scripts": "scripts",
               "Update": "update", "Backups": "backups",
@@ -2353,7 +2357,7 @@ _LIVE_TABS = {"Overview": "", "Provision": "provision",
 _INSTANT_TOGGLE_OFF = {"update", "scripts", "remote", "wgextra"}
 
 _ADMIN_TABS = {"provision", "routes", "wan", "capsman", "guest-wifi",
-               "security", "harden", "nextdns", "qos", "portfwd",
+               "security", "harden", "nextdns", "qos", "portfwd", "nat",
                "remote", "tunnel", "scripts", "update", "backups",
                "tempaccess", "interfaces", "share", "wgextra"}
 
@@ -6346,7 +6350,8 @@ def _provision_actions(provisioned: bool, online: bool) -> str:
 
 def _render_device_provision(name, user, raw, csrf, *, hub_ip="", script=None,
                              creds=None, msg="", error="", provisioned=False,
-                             online=False, login="", shared=False) -> str:
+                             online=False, login="", shared=False,
+                             fetch_url="", fetch_insecure=False) -> str:
     tabbar = _device_tabbar(name, "provision", True, csrf)
     q = quote(name)
     banner = (f'<div class="box" style="border-left:4px solid #16a34a">{esc(msg)}'
@@ -6468,7 +6473,10 @@ def _render_device_provision(name, user, raw, csrf, *, hub_ip="", script=None,
             head = ('<h2>Provisioning script — paste into the new router</h2>'
                     '<p class="muted">Open the router in WinBox/WebFig → <b>New '
                     'Terminal</b>, paste this, press Enter.</p>')
-            body = (f'<pre style="{_PRE}">{esc(script)}</pre>{srv}'
+            full = f'<pre style="{_PRE}">{esc(script)}</pre>'
+            if fetch_url:
+                full = _prov_link.copy_block(fetch_url, full, fetch_insecure)
+            body = (f'{full}{srv}'
                     f'<p class="muted">The script sets the password in plain text — '
                     f'paste it, then clear your clipboard.</p>')
         out = (f'<div class="box" style="border-left:4px solid #16a34a">{head}{body}'
@@ -6962,6 +6970,8 @@ def _field_html(desc) -> str:
     if t == "static":
         return (f'<div class="f full"><label class="f">{esc(label)}</label>'
                 f'<div>{esc(desc.get("value",""))}</div>{hint}</div>')
+    if t == "order":
+        return _nat.render_order_field(desc)
     if t == "rows":
         cols = desc["cols"]
         name = desc["name"]
@@ -9317,7 +9327,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                  metrics_token=None, devices_db=None, defaults=None,
                  push_log_db=None, access_cfg=None, billing_cfg=None,
                  smtp_cfg=None, config_path=None, alert_log_db=None,
-                 rate_limit=True, admin_2fa=True):
+                 rate_limit=True, admin_2fa=True, telegram_cfg=None,
+                 provision_fetch_insecure=False):
     """`admin_2fa=False` lets the tests sign in as the platform admin
     without first setting up two-factor sign-in, which the website
     otherwise insists on for that account."""
@@ -9653,6 +9664,21 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             path = url.path
             if path == "/health":
                 return self._send(200, "ok")
+            # The one-line install: a router fetching its script, once.
+            if path.startswith("/provision/s/"):
+                tok = _prov_link.token_from_path(path)
+                if (not self._is_https() and self.client_address[0]
+                        not in ("127.0.0.1", "::1")):
+                    return self._send(403, "HTTPS required")
+                hub_file = _hub_path(devices_db)
+                hub = _hub_load(hub_file)
+                script = _prov_link.take_script(hub, tok) if tok else None
+                if tok:
+                    _hub_save(hub_file, hub)
+                if script is None:
+                    return self._send(404, "not found")
+                return self._send(200, script, "text/plain; charset=utf-8",
+                                  headers={"Cache-Control": "no-store"})
 
             # Paying an invoice by card, from the link on the invoice. No
             # session: a customer who has to remember a password to pay
@@ -10403,6 +10429,10 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 msg=q.get("ok", [""])[0],
                 error=q.get("error", [""])[0],
                 smtp=smtp_settings, billing_on=billing is not None,
+                telegram_html=_web_telegram.settings_box(
+                    auth.get_setting("telegram") if auth else None,
+                    self._session()["csrf"],
+                    _web_telegram.source(auth, telegram_cfg)),
                 billing_contact=auth.get_billing_contact() if auth else None,
                 runner_status=_billing_status() if billing else None,
                 hub_ip=hub_ip, hub_port=hub_port, router_count=router_count,
@@ -11327,6 +11357,25 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             auth.set_smtp(cfg)
             return self._redirect("/superadmin?ok=" +
                                   quote("Email (SMTP) settings saved."))
+
+        def _post_superadmin_telegram(self, user, path):
+            """Superadmin-only: save the Telegram alert settings, or send a
+            test message with whatever is in effect (DB, else config.yaml)."""
+            if not (user and user.get("is_superadmin")):
+                return self._send(403, "forbidden")
+            flat, _ = self._form()
+            sess = self._session()
+            if sess is None or flat.get("csrf") != sess["csrf"]:
+                return self._send(400, "bad csrf token")
+            if auth is None:
+                return self._redirect("/superadmin?error=" +
+                                      quote("Auth store is not enabled."))
+            if path.endswith("-test"):
+                ok, text = _web_telegram.send_test(auth, telegram_cfg)
+            else:
+                ok, text = True, _web_telegram.save_from_form(auth, flat)
+            return self._redirect("/superadmin?" + ("ok=" if ok else "error=")
+                                  + quote(text))
 
         def _post_change_plan(self, user):
             """A company changing its own packet.
@@ -12535,7 +12584,7 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 audit.close()
 
         def _device_provision_page(self, name, user, msg="", script=None,
-                                   creds=None, error=""):
+                                   creds=None, error="", fetch_url=""):
             raw = self._device_raw(name)
             if raw is None:
                 return self._send(400, "This device is not managed in the "
@@ -12569,7 +12618,9 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                                             script=script, creds=creds, msg=msg,
                                             error=error, provisioned=provisioned,
                                             online=online, login=login,
-                                            shared=bool(riding))
+                                            shared=bool(riding),
+                                            fetch_url=fetch_url,
+                                            fetch_insecure=provision_fetch_insecure)
             return self._send(200, page, "text/html; charset=utf-8")
 
         def _device_provision_post(self, flat, user):
@@ -12659,6 +12710,13 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 harden=True,
                 enable_api=flat.get("enable_api") == "1", lock_api=lock_api,
                 join_url=join_url, prev_pub=prev_pub)
+            # One line to paste instead of the whole script: the router
+            # fetches it once, over HTTPS, within 30 minutes.
+            hub = _hub_load(hub_file)
+            fetch_url = _prov_link.fetch_url(
+                _public_base(auth) or self._request_base(),
+                _prov_link.new_token(hub, name, script))
+            _hub_save(hub_file, hub)
             creds = {"user": uname, "pwd": pwd, "ip": tunnel_ip, "hub": hub_ip,
                      "pubkey": dev_pub, "reg_ok": reg_ok, "reg_err": reg_err,
                      "peers_path": peers_path,
@@ -12681,7 +12739,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             else:
                 msg = "Generated a strong password and script for this device."
             return self._device_provision_page(name, user, script=script,
-                                                creds=creds, msg=msg)
+                                                creds=creds, msg=msg,
+                                                fetch_url=fetch_url)
 
         # ---- one router, two companies -------------------------------------
         def _mgmt_login(self, store, name, raw) -> str:
@@ -16299,6 +16358,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._post_superadmin_billing(user)
             if path == "/superadmin/smtp":
                 return self._post_superadmin_smtp(user)
+            if path in ("/superadmin/telegram", "/superadmin/telegram-test"):
+                return self._post_superadmin_telegram(user, path)
             if path == "/superadmin/ai":
                 return self._post_superadmin_ai(user)
             if path == "/superadmin/offsite":
@@ -18893,7 +18954,7 @@ def serve(metrics_db, state_file, host="127.0.0.1", port=8080, auth_db=None,
           secure_cookies=False, metrics_token=None, devices_db=None,
           defaults=None, push_log_db=None, access_cfg=None, billing_cfg=None,
           smtp_cfg=None, config_path=None, alert_log_db=None,
-          admin_2fa=True):
+          admin_2fa=True, telegram_cfg=None, provision_fetch_insecure=False):
     if metrics_db and not os.path.exists(metrics_db):
         log.warning("metrics DB %s not found yet — start the monitor first",
                     metrics_db)
@@ -18908,7 +18969,9 @@ def serve(metrics_db, state_file, host="127.0.0.1", port=8080, auth_db=None,
                                    secure_cookies, metrics_token, devices_db,
                                    defaults, push_log_db, access_cfg,
                                    billing_cfg, smtp_cfg, config_path,
-                                   alert_log_db, admin_2fa=admin_2fa))
+                                   alert_log_db, admin_2fa=admin_2fa,
+                                   telegram_cfg=telegram_cfg,
+                                   provision_fetch_insecure=provision_fetch_insecure))
     scheme = "auth ON" if auth else "auth OFF (open)"
     billing_note = "  billing ON" if (billing_cfg or {}).get("db") else ""
     log.info("Dashboard at http://%s:%d  [%s]%s  Prometheus: /metrics",

@@ -25,6 +25,7 @@ from ..util import as_bool, mbps_text, mbps_to_bps, rate_bps, uptime_to_seconds
 from . import voip as _voip
 from . import vpnusers as _vu
 from . import wgextra as _wgx
+from . import nat as _nat
 from .api import PlanRefused, PushError
 from .plan import Operation, Plan
 from .reconcile import _norm, reconcile_list
@@ -3937,6 +3938,7 @@ FEATURES = {
                 "plan": portfwd_plan, "unmanaged": portfwd_unmanaged,
                 "adopt": True, "path": _NAT, "prefix": _PF_TAG,
                 "adopt_name": _pf_adopt_name},
+    "nat": _nat.FEATURE,
     "interfaces": {"title": "Interfaces", "write": False,
                    "read": interfaces_read, "summary": interfaces_summary},
     "remote": {"title": "Remote access", "write": True, "read": remote_read,
@@ -3971,7 +3973,8 @@ FEATURES = {
 # tab label -> url slug (Overview/Backups handled elsewhere)
 TAB_SLUGS = {"Routes": "routes", "WAN": "wan", "Security": "security",
              "Restrict access": "harden", "DNS": "nextdns",
-             "QoS": "qos", "Port forwarding": "portfwd", "Interfaces": "interfaces",
+             "QoS": "qos", "Port forwarding": "portfwd", "NAT": "nat",
+             "Interfaces": "interfaces",
              "Remote access": "remote", "VPN": "tunnel",
              "Scripts": "scripts", "Update": "update",
              "Departments": "departments",

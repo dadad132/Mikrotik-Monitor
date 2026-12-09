@@ -3468,6 +3468,7 @@ _RESTORE_UPLOAD_ASK = ("Restore from this file? This OVERWRITES every "
 
 def _render_superadmin(user, rows: list, backups: list, csrf: str = "",
                        msg: str = "", error: str = "", smtp=None,
+                       telegram_html: str = "",
                        billing_on: bool = False, billing_contact=None,
                        hub_ip: str = "", hub_port: str = "",
                        router_count: int = 0, hub_pubkey: str = "",
@@ -3655,7 +3656,7 @@ def _render_superadmin(user, rows: list, backups: list, csrf: str = "",
              f'{_selfcheck_box(selfcheck or [])}'
              f'{_tunnel_health_box(tunnel_rows or [], tunnel_err)}'
              f'{quote_html}{table}'
-             f'{_smtp_settings_box(smtp, csrf)}'
+             f'{_smtp_settings_box(smtp, csrf)}{telegram_html}'
              f'{ai_html}'
              f'{_billing_contact_box(billing_contact, csrf)}'
              f'{_yoco_box(yoco, csrf, yoco_hook_url)}'

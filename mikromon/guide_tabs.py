@@ -279,6 +279,18 @@ TABS = [
              "forward what genuinely has to be reachable, and never expose a "
              "device's admin page this way."},
 
+    {"slug": "nat", "title": "NAT", "art": None,
+     "what": "Shows every NAT rule on the router, top to bottom, and lets you "
+             "change the order they run in. The first rule that matches wins, "
+             "so order matters. Rules RouterOS makes by itself (dynamic) are "
+             "shown but cannot be moved.",
+     "steps": ["Use <b>Up</b> and <b>Down</b> to move a rule.",
+               "<b>Preview</b> shows each move, then <b>Apply</b>. With Safe mode "
+               "ticked, a backup is taken first and the old order comes back "
+               "by itself if the router stops answering."],
+     "warn": "Moving a masquerade or dst-nat rule can cut a whole site off the "
+             "internet or break a port forward. Change one rule at a time."},
+
     {"slug": "tunnel", "title": "VPN — connecting sites together",
      "art": "tunnel_sites",
      "what": "Lets two of your sites reach each other's LANs across the "

@@ -36,6 +36,7 @@ web:
   host: 127.0.0.1     # 0.0.0.0 to expose on the network — see "access anywhere" below
   port: 8080
   secure_cookies: false   # set true when serving over HTTPS (behind a proxy/tunnel)
+  provision_fetch_insecure: false  # true ONLY if this server uses a self-signed HTTPS cert (adds check-certificate=no to the one-line router command)
   # domain: easymikrotik.com   # your public domain — the installer sets up nginx +
   #                            # Let's Encrypt TLS automatically when this is set.
   #                            # Or pass as env var: DOMAIN=easymikrotik.com sudo bash deploy/install.sh
@@ -121,6 +122,11 @@ startup_grace_minutes: 20
 # ----------------------------------------------------------------------------
 # Email / SMTP — where alerts are delivered.
 # ----------------------------------------------------------------------------
+# telegram:                        # optional: also send alerts to Telegram
+#   bot_token: "123456:ABC-DEF..."  # from @BotFather (or set it in Platform admin)
+#   chat_id: "123456789"            # or a list of chat ids
+#   min_severity: WARNING
+
 smtp:
   # cPanel / shared hosting (e.g. domains.co.za):
   # Port 465 with implicit SSL is recommended — more reliable than 587 STARTTLS.

@@ -1,7 +1,7 @@
 """Notification layer.
 
 `build_notifiers(config)` returns the configured channels. The layer is
-deliberately pluggable: add a TelegramNotifier / WebhookNotifier with the same
+deliberately pluggable (Telegram lives in telegram.py): add a WebhookNotifier with the same
 `send(alerts)` interface and wire it in here — the engine stays unchanged.
 """
 from __future__ import annotations
@@ -10,6 +10,7 @@ from .base import Notifier
 from .email_smtp import EmailNotifier
 from .file_outbox import OutboxNotifier
 from .org_email import OrgEmailNotifier  # noqa: F401  (re-export)
+from .telegram import TelegramNotifier
 
 
 def build_notifiers(config):
@@ -27,4 +28,10 @@ def build_notifiers(config):
             config.smtp, config.auth_db, config.devices_db,
             alert_log_db=getattr(config, "alert_log_db", None),
             billing_db=(getattr(config, "billing", None) or {}).get("db")))
+    # Telegram: Platform admin settings (auth.db) win over config.yaml; a
+    # no-op while neither is set.
+    if getattr(config, "telegram", None) or getattr(config, "auth_db", None):
+        notifiers.append(TelegramNotifier(
+            getattr(config, "telegram", None),
+            auth_db=getattr(config, "auth_db", None)))
     return notifiers

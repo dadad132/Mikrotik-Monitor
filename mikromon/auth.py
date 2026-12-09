@@ -160,7 +160,7 @@ def address_group(ip: str) -> str:
 class AuthStore:
     # Settings holding a password or a key: sealed at rest (vault.py).
     _SEALED_SETTINGS = frozenset({"smtp", "yoco", "ai", "nextdns",
-                                  "paylink_secret", "offsite"})
+                                  "paylink_secret", "offsite", "telegram"})
 
     def __init__(self, path: str):
         self.path = path
