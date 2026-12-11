@@ -82,27 +82,90 @@ def format_message(alerts) -> str:
         message = message[:3999] + "…"
     return message
 
-def send_message(bot_token, chat_id, text, *, api_base="https://api.telegram.org", opener=None, timeout=10):
-    """Send message via Telegram Bot API."""
-    body = json.dumps({
-        "chat_id": chat_id,
-        "text": text,
-        "disable_web_page_preview": True
-    }).encode()
+def platform_bot_token(auth, fallback=None) -> str:
+    """The platform bot token, from Platform admin or the config.yaml fallback.
+
+    Empty when Telegram is not configured. A disabled platform setting still
+    yields the token: disabling the superadmin's own chat must not stop
+    organisations that connected to the same bot.
+    """
+    d = None
+    try:
+        if auth is not None:
+            d = auth.get_setting("telegram")
+    except Exception:
+        d = None
+    if isinstance(d, dict):
+        token = str(d.get("bot_token") or "").strip()
+        if token:
+            return token
+    if fallback is not None and getattr(fallback, "bot_token", ""):
+        return str(fallback.bot_token).strip()
+    return ""
+
+
+def _api(method, bot_token, payload=None, *, api_base="https://api.telegram.org",
+         opener=None, timeout=10):
+    """One Bot API call. Raises RuntimeError with Telegram's description
+    (never the token) when the response says ok=false."""
+    body = json.dumps(payload or {}).encode()
     req = urllib.request.Request(
-        f"{api_base}/bot{bot_token}/sendMessage",
+        f"{api_base}/bot{bot_token}/{method}",
         data=body,
         headers={"Content-Type": "application/json"},
-        method="POST"
-    )
+        method="POST")
     resp = (opener or urllib.request.urlopen)(req, timeout=timeout)
-    if hasattr(resp, "read"):
-        try:
-            data = json.loads(resp.read() or b"{}")
-        except (ValueError, TypeError):
-            data = None
-        if isinstance(data, dict) and data.get("ok") is False:
-            raise RuntimeError(str(data.get("description") or "telegram error"))
+    raw = resp.read() if hasattr(resp, "read") else b""
+    try:
+        data = json.loads(raw or b"{}")
+    except (ValueError, TypeError):
+        data = None
+    if isinstance(data, dict) and data.get("ok") is False:
+        raise RuntimeError(str(data.get("description") or "telegram error"))
+    return data if isinstance(data, dict) else {}
+
+
+def bot_username(bot_token, *, api_base="https://api.telegram.org", opener=None,
+                 timeout=10) -> str:
+    """The bot's @username, from getMe. Empty when Telegram does not say."""
+    data = _api("getMe", bot_token, {}, api_base=api_base, opener=opener,
+                timeout=timeout)
+    result = data.get("result") if isinstance(data, dict) else None
+    if isinstance(result, dict):
+        return str(result.get("username") or "").strip()
+    return ""
+
+
+def recent_updates(bot_token, *, api_base="https://api.telegram.org", opener=None,
+                   timeout=10, limit=100) -> list:
+    """Pending updates, read without consuming them (offset is not advanced).
+
+    Used by "Check connection": the org's one-time code is matched against
+    /start payloads. A later successful match acknowledges up to that update
+    so the same tap cannot connect a second organisation.
+    """
+    data = _api("getUpdates", bot_token, {
+        "limit": int(limit), "timeout": 0,
+        "allowed_updates": ["message"],
+    }, api_base=api_base, opener=opener, timeout=timeout)
+    result = data.get("result") if isinstance(data, dict) else None
+    return result if isinstance(result, list) else []
+
+
+def acknowledge_updates(bot_token, update_id, *, api_base="https://api.telegram.org",
+                       opener=None, timeout=10) -> None:
+    """Drop updates up to and including `update_id`."""
+    _api("getUpdates", bot_token, {"offset": int(update_id) + 1, "timeout": 0},
+         api_base=api_base, opener=opener, timeout=timeout)
+
+
+def send_message(bot_token, chat_id, text, *, api_base="https://api.telegram.org", opener=None, timeout=10):
+    """Send message via Telegram Bot API."""
+    _api("sendMessage", bot_token, {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }, api_base=api_base, opener=opener, timeout=timeout)
 
 class TelegramNotifier(Notifier):
     name = "telegram"

@@ -117,6 +117,10 @@ AI_DEFAULTS = {
 }
 
 
+# Distinguishes "leave the pending connect code alone" from "clear it".
+_UNSET = object()
+
+
 def _next_report_due(schedule: str, from_ts: float | None = None) -> float | None:
     """Return the unix timestamp when the next scheduled report should fire."""
     secs = REPORT_INTERVALS.get(schedule)
@@ -226,6 +230,12 @@ class AuthStore:
         self._add_col_if_missing("orgs", "address", "TEXT")
         self._add_col_if_missing("orgs", "vat_number", "TEXT")
         self._add_col_if_missing("orgs", "alert_emails", "TEXT NOT NULL DEFAULT '[]'")
+        # Per-org Telegram alerts. The bot token is the platform one (sealed
+        # under platform_settings "telegram"); only the org's own chat ids,
+        # whether alerts are on, and a short-lived connect code live here.
+        # Chat ids are not a secret the way a bot token is, but the connect
+        # code is a one-time claim, so the whole blob is sealed at rest.
+        self._add_col_if_missing("orgs", "telegram", "TEXT NOT NULL DEFAULT ''")
         self._add_col_if_missing("orgs", "report_schedule",
                                  "TEXT NOT NULL DEFAULT 'none'")
         self._add_col_if_missing("orgs", "report_next_due", "REAL")
@@ -1377,6 +1387,110 @@ class AuthStore:
                 "UPDATE orgs SET alert_emails = ? WHERE id = ?",
                 (json.dumps(clean), int(org_id)))
             self.db.commit()
+
+    # ----- per-org Telegram alerts ------------------------------------------
+    def _open_telegram_blob(self, stored: str) -> dict:
+        """The dict sealed into `orgs.telegram`, or {} if it is empty or
+        cannot be opened. A blob left unsealed (no cryptography package)
+        is read as the dict itself."""
+        if not stored:
+            return {}
+        try:
+            value = json.loads(stored)
+        except (json.JSONDecodeError, TypeError):
+            return {}
+        if isinstance(value, str):
+            opened = vault.unseal(value, self._dir) if vault.is_sealed(value) else value
+            if not opened:
+                return {}
+            try:
+                value = json.loads(opened)
+            except (json.JSONDecodeError, TypeError):
+                return {}
+        return value if isinstance(value, dict) else {}
+
+    def _seal_telegram_blob(self, payload: dict) -> str:
+        text = json.dumps(payload)
+        sealed = vault.seal(text, self._dir)
+        if isinstance(sealed, str) and vault.is_sealed(sealed):
+            return json.dumps(sealed)
+        return text
+
+    def _telegram_raw(self, org_id: int):
+        row = self.db.execute(
+            "SELECT telegram FROM orgs WHERE id = ?",
+            (int(org_id),)).fetchone()
+        if not row or not row[0]:
+            return {}
+        return self._open_telegram_blob(row[0])
+
+    def get_org_telegram(self, org_id: int) -> dict:
+        """This org's Telegram alert settings, or a disabled empty record.
+
+        Shape: {chat_ids: [str], enabled: bool, connect: {code, expires} | None}.
+        The platform bot token is never stored here.
+        """
+        d = self._telegram_raw(org_id)
+        ids = [str(x).strip() for x in (d.get("chat_ids") or [])
+               if str(x).strip()]
+        connect = d.get("connect") if isinstance(d.get("connect"), dict) else None
+        return {"chat_ids": ids, "enabled": bool(d.get("enabled")),
+                "connect": connect}
+
+    def set_org_telegram(self, org_id: int, *, chat_ids=None, enabled=None,
+                         connect=_UNSET) -> dict:
+        """Merge and seal this org's Telegram settings. Omitted fields stay.
+
+        `connect` is the pending deep-link claim ({code, expires}). Pass None
+        to clear a used or expired code. Pass chat_ids=[] to disconnect.
+        """
+        cur = self.get_org_telegram(org_id)
+        if chat_ids is not None:
+            seen, ids = set(), []
+            for raw in chat_ids:
+                cid = str(raw).strip()
+                if cid and cid not in seen:
+                    seen.add(cid)
+                    ids.append(cid)
+            cur["chat_ids"] = ids
+        if enabled is not None:
+            cur["enabled"] = bool(enabled)
+        if connect is not _UNSET:
+            cur["connect"] = connect
+        payload = {"chat_ids": cur["chat_ids"], "enabled": cur["enabled"]}
+        if cur.get("connect"):
+            payload["connect"] = cur["connect"]
+        sealed = self._seal_telegram_blob(payload)
+        with self._lock:
+            self.db.execute(
+                "UPDATE orgs SET telegram = ? WHERE id = ?",
+                (sealed, int(org_id)))
+            self.db.commit()
+        return self.get_org_telegram(org_id)
+
+    def pending_telegram_codes(self, now: float | None = None) -> dict:
+        """Unexpired deep-link codes, code -> org_id.
+
+        "Check connection" uses this so confirming one organisation's tap
+        does not drop another organisation's still-waiting /start.
+        """
+        now = time.time() if now is None else now
+        rows = self.db.execute(
+            "SELECT id, telegram FROM orgs "
+            "WHERE telegram IS NOT NULL AND telegram != ''").fetchall()
+        out = {}
+        for r in rows:
+            connect = self._open_telegram_blob(r[1] or "").get("connect") or {}
+            if not isinstance(connect, dict):
+                continue
+            code = str(connect.get("code") or "")
+            try:
+                expires = float(connect.get("expires") or 0)
+            except (TypeError, ValueError):
+                expires = 0
+            if code and expires >= now:
+                out[code] = r[0]
+        return out
 
     def get_report_schedule(self, org_id: int) -> str:
         row = self.db.execute(

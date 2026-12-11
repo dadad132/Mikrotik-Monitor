@@ -35,7 +35,8 @@ TABS = [
              "WireGuard. You never need a public IP or a port forward at the "
              "site.",
      "steps": ["Click <b>Generate script</b>.",
-               "Copy the whole thing.",
+               "Copy the one-line command. The full script stays folded "
+               "underneath if you ever need to read it.",
                "Open the router in Winbox or WebFig, go to <b>New Terminal</b>, "
                "paste it and press Enter.",
                "Wait about a minute, then click <b>Test connection</b> here. "
