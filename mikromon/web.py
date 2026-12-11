@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 from . import guide_tabs
 from . import provision_link as _prov_link
 from . import web_telegram as _web_telegram
+from . import web_org_telegram as _org_telegram
 from .push import nat as _nat
 from .auth import AuthStore
 from .config import DEFAULT_CHECKS
@@ -6476,9 +6477,7 @@ def _render_device_provision(name, user, raw, csrf, *, hub_ip="", script=None,
             full = f'<pre style="{_PRE}">{esc(script)}</pre>'
             if fetch_url:
                 full = _prov_link.copy_block(fetch_url, full, fetch_insecure)
-            body = (f'{full}{srv}'
-                    f'<p class="muted">The script sets the password in plain text — '
-                    f'paste it, then clear your clipboard.</p>')
+            body = f'{full}{srv}'
         out = (f'<div class="box" style="border-left:4px solid #16a34a">{head}{body}'
                f'<div class="fields">'
                f'{_secret_field("Username", c.get("user", ""), "su")}'
@@ -9981,8 +9980,9 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 # Owners see their packet and can move up from here; the
                 # count is what makes "you are nearly full" honest.
                 _own = AuthStore.is_owner(user)
+                _csrf = self._session()["csrf"]
                 return self._send(200, _render_account(
-                    user, self._session()["csrf"],
+                    user, _csrf,
                     msg=q.get("ok", [""])[0], error=q.get("error", [""])[0],
                     org=org_data,
                     bill=(billing.get(user["org_id"])
@@ -9990,7 +9990,10 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     device_count=(self._org_device_count(user["org_id"])
                                   if _own else 0),
                     yoco_on=self._yoco_live(),
-                    twofa=self._twofa_view(user)),
+                    twofa=self._twofa_view(user),
+                    telegram_html=(_org_telegram.settings_box(
+                        auth, user["org_id"], _csrf, telegram_cfg)
+                        if auth and _own else "")),
                     "text/html; charset=utf-8")
             if path == "/guide":
                 return self._send(200, _render_guide(user),
@@ -16338,6 +16341,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._post_account()
             if path == "/account/send-test-email":
                 return self._post_test_email()
+            if path == "/account/telegram":
+                return self._post_account_telegram()
             if path == "/tips/seen":
                 return self._post_tips_seen()
             # Superadmin server-backup actions: dispatched before the
@@ -18611,6 +18616,46 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                                   error=f"SMTP error ({type(exc).__name__}): {exc}")
             return _json_resp(True,
                               msg=f"Test email sent to: {', '.join(recipients)}")
+
+        def _post_account_telegram(self):
+            """Owner-only: connect, save, or test this company's Telegram."""
+            user = self._user()
+            if not user:
+                return self._redirect("/login")
+            if not AuthStore.is_owner(user):
+                return self._send(403, "forbidden")
+            flat, _ = self._form()
+            sess = self._session()
+            if sess is None or flat.get("csrf") != sess["csrf"]:
+                return self._send(400, "bad csrf token")
+            if auth is None:
+                return self._redirect("/account?error=" + quote(
+                    "Accounts are not enabled on this server.") + "#telegram")
+            action = flat.get("action") or "save"
+            org_id = user["org_id"]
+            if action == "link":
+                from .notify.telegram import platform_bot_token
+                if not platform_bot_token(auth, telegram_cfg):
+                    return self._redirect("/account?error=" + quote(
+                        "Telegram is not set up on this server yet. Ask the "
+                        "platform admin to add the bot under Platform.")
+                        + "#telegram")
+                _org_telegram.new_connect_code(auth, org_id)
+                return self._redirect("/account?ok=" + quote(
+                    "Link ready. Open it, tap Start in Telegram, then "
+                    "press Check connection.") + "#telegram")
+            if action == "check":
+                ok, text = _org_telegram.check_connection(
+                    auth, org_id, telegram_cfg)
+                return self._redirect("/account?" + ("ok=" if ok else "error=")
+                                      + quote(text) + "#telegram")
+            if action == "test":
+                from .notify.org_telegram import send_org_test
+                ok, text = send_org_test(auth, org_id, telegram_cfg)
+                return self._redirect("/account?" + ("ok=" if ok else "error=")
+                                      + quote(text) + "#telegram")
+            text = _org_telegram.save_from_form(auth, org_id, flat)
+            return self._redirect("/account?ok=" + quote(text) + "#telegram")
 
         # ---- Temp Access tab ----
         def _device_tempaccess_page(self, name, user, creds=None,

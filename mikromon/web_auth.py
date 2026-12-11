@@ -517,7 +517,8 @@ def _plan_upgrade_box(csrf: str, bill, device_count: int = 0,
 def _render_account(user, csrf: str, msg: str = "", error: str = "",
                     org: dict | None = None, bill=None,
                     device_count: int = 0,
-                    yoco_on: bool = False, twofa=None) -> str:
+                    yoco_on: bool = False, twofa=None,
+                    telegram_html: str = "") -> str:
     note = _flash(msg, error)
     org_name = user.get("org_name", "")
     uname_row = (f'<p>Username <span class="muted">(your existing login — you can '
@@ -647,7 +648,9 @@ def _render_account(user, csrf: str, msg: str = "", error: str = "",
             f'&#9993; Send test email</button>'
             f'<span style="color:var(--text-faint);font-size:12px">'
             f'Sends a test notification to the alert recipients above</span>'
-            f'</div></div>'
+            f'</div>'
+            + (telegram_html or "")
+            + '</div>'
             + _EMAIL_POPUP_HTML)
     plan_box = (_plan_upgrade_box(csrf, bill, device_count, yoco_on)
                 if AuthStore.is_owner(user)
@@ -3811,7 +3814,7 @@ def _render_guide(user, tab_intro: dict | None = None) -> str:
         ("billing", "Trials, plans &amp; billing"),
         ("activity", "Activity log"),
         ("linemon", "When a line drops: the AI monitor"),
-        ("alerts", "Who gets emailed, and about what"),
+        ("alerts", "Who gets told, and about what"),
         ("twofa", "Two-factor sign-in"),
         ("tips", "The tips that appear once"),
         ("glossary", "Glossary — what do these words mean?"),
@@ -3863,6 +3866,8 @@ def _render_guide(user, tab_intro: dict | None = None) -> str:
     provision = _guide_section("provision", "Adding a new router (Provision)", (
         '<p>The <b>Provision</b> tab generates a small script you paste '
         'into the router\'s own terminal (via Winbox/SSH) once, by hand. '
+        'Copy the one-line command it shows; the full script stays folded '
+        'underneath. '
         'It creates a dedicated API user this dashboard uses from then on — '
         'your normal admin login is never stored here. It also sets up the '
         'router as a WireGuard peer of this dashboard\'s server (the '
@@ -4083,7 +4088,7 @@ def _render_guide(user, tab_intro: dict | None = None) -> str:
         'are not shut out of it, because the person standing at the branch is '
         'usually not the owner.</p>'))
 
-    alerts = _guide_section("alerts", "Who gets emailed, and about what", (
+    alerts = _guide_section("alerts", "Who gets told, and about what", (
         '<p>There are two separate lists, and they add up rather than '
         'replacing each other.</p>'
         '<p><b>The company list</b> lives on <b>Account &rarr; Company '
@@ -4108,7 +4113,16 @@ def _render_guide(user, tab_intro: dict | None = None) -> str:
         'there) until the line is back. Safe mode also emails if it ever has '
         'to put a router back to its previous settings after a change.</p>'
         '<p class="muted">Turning your switch on affects nobody else, and '
-        'turning it off does not stop anyone else being told.</p>'))
+        'turning it off does not stop anyone else being told.</p>'
+        '<p><b>Telegram</b> carries the same events: a site going offline, '
+        'coming back online, and a WAN switch (failover or failback). On '
+        '<b>Account &rarr; Company details</b> the owner connects it with '
+        'the platform bot &mdash; open the link, tap <b>Start</b> in '
+        'Telegram, then <b>Check connection</b> &mdash; or paste one or more '
+        'chat ids. Alerts stay off until <b>Enabled</b> is ticked. You do '
+        'not create your own bot; if the platform has not set one up yet, '
+        'the page says so. <b>Send test message</b> confirms the chat '
+        'without ever showing the bot token.</p>'))
 
     linemon = _guide_section("linemon", "When a line drops: the AI monitor", (
         '<p>When a site loses its main internet line and moves to its '
