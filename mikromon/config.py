@@ -214,13 +214,16 @@ class AppConfig:
     state_file: str = "./state.json"
     log_level: str = "INFO"
     confirmations: int = 2
-    startup_grace_minutes: int = 20  # suppress alert emails for this long right
+    startup_grace_minutes: int = 20  # suppress alerts for this long right
                                       # after the monitor (re)starts — devices
                                       # reconnecting their hub tunnel after a
                                       # server restart look "down" for a while,
-                                      # which isn't a real outage. Anything
-                                      # still unhealthy once the window ends
-                                      # gets alerted then. 0 disables this.
+                                      # which isn't a real outage. A condition
+                                      # that becomes unhealthy during the
+                                      # window and is still unhealthy when it
+                                      # ends gets alerted then. One that was
+                                      # already open before this start is not
+                                      # logged or sent again. 0 disables this.
     smtp: SmtpConfig | None = None
     outbox_dir: str | None = None  # if set, also write alert digests as .eml/.html
     telegram: object = None  # notify.telegram.TelegramConfig; Platform admin overrides it

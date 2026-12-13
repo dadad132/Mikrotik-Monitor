@@ -125,7 +125,8 @@ org_b = auth.signup("b@org.test", "secret123", "Beta")
 
 blank = auth.get_org_telegram(org_a)
 check("a new org has Telegram off and no chats",
-      blank == {"chat_ids": [], "enabled": False, "connect": None})
+      blank == {"chat_ids": [], "enabled": False, "connect": None,
+                "frequency": 0})
 
 saved = auth.set_org_telegram(org_a, chat_ids=["42", "42", " 77 "],
                               enabled=False)

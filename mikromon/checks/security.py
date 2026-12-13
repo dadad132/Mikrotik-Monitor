@@ -8,15 +8,29 @@ Sources, all read-only:
 De-duplication: every interesting item gets a stable signature stored in state,
 so the same log line is never alerted twice — even across restarts. On the very
 first poll of a device we *seed* the signatures silently, so you are not flooded
-with the entire pre-existing log buffer when the monitor starts.
+with the entire pre-existing log buffer when the monitor starts. A later poll
+whose buffer does not continue from those remembered lines (the ring rotated
+past them, or the remembered list was lost) is seeded the same way: only lines
+that show up after one we have already handled are new.
+
+The monitor's own API logins are not events. Each poll, and each config push,
+opens a RouterOS API session from the hub (often 10.10.0.1, which is outside
+the site's LAN) and RouterOS writes a fresh /log line for it. Those lines are
+the accounts in `username` and `push_username` logging in via api. They are
+remembered and never alerted. A different user, or the same user over Winbox,
+SSH, or WebFig, still is.
 """
 from __future__ import annotations
+
+import re
 
 from ..alert import Severity
 from ..util import ip_in_subnets, short_hash
 from .base import Check
 
 _SEEN_CAP = 800  # max remembered signatures per stream
+_USER_RE = re.compile(r"\buser\s+(\S+)", re.I)
+_VIA_RE = re.compile(r"\bvia\s+(\S+)", re.I)
 
 
 def _remember(mem: dict, stream: str, sig: str) -> bool:
@@ -31,10 +45,43 @@ def _remember(mem: dict, stream: str, sig: str) -> bool:
 
 
 def _source_ip(message: str) -> str:
-    import re
-
     m = re.search(r"from\s+([0-9a-fA-F:.]+)", message)
     return m.group(1) if m else ""
+
+
+def _log_user(message: str) -> str:
+    m = _USER_RE.search(message or "")
+    return m.group(1) if m else ""
+
+
+def _via_name(text: str) -> str:
+    m = _VIA_RE.search(text or "")
+    return m.group(1).lower().rstrip(".,;") if m else ""
+
+
+def _is_api_via(via: str) -> bool:
+    """RouterOS reports the API as 'api' and, on some versions, 'api-ssl'."""
+    v = (via or "").strip().lower()
+    return v == "api" or v.startswith("api-")
+
+
+def _own_accounts(dev) -> set:
+    names = set()
+    for attr in ("username", "push_username"):
+        name = str(getattr(dev, attr, "") or "").strip()
+        if name:
+            names.add(name)
+    return names
+
+
+def _own_api_login(dev, user: str, via: str) -> bool:
+    """True when this is our own monitoring or push account over the API.
+
+    Compared exactly: RouterOS usernames are case-sensitive, and a lookalike
+    account is precisely the sort of login this check exists to report.
+    """
+    who = (user or "").strip()
+    return bool(who) and who in _own_accounts(dev) and _is_api_via(via)
 
 
 class SecurityCheck(Check):
@@ -55,6 +102,7 @@ class SecurityCheck(Check):
 
     # ----- /log -------------------------------------------------------------
     def _scan_log(self, snap, dev, ctx, mem, seeding):
+        classified = []
         for row in snap.rows("log")[-300:]:
             topics = str(row.get("topics", "")).lower()
             message = str(row.get("message", ""))
@@ -64,6 +112,7 @@ class SecurityCheck(Check):
             sev = None
             title = None
             cause = ""
+            own_api = False
             if "login failure" in low or ("login" in low and "failure" in low):
                 sev = Severity.WARNING
                 src = _source_ip(message)
@@ -72,6 +121,9 @@ class SecurityCheck(Check):
                          "failures may indicate a brute-force attempt.")
             elif "account" in topics and "logged in" in low:
                 src = _source_ip(message)
+                user = _log_user(message)
+                via = _via_name(message)
+                own_api = _own_api_login(dev, user, via)
                 external = src and not ip_in_subnets(src, dev.lan_subnets)
                 sev = Severity.WARNING if external else Severity.INFO
                 title = "Admin login" + (f" from {src}" if src else "")
@@ -85,10 +137,33 @@ class SecurityCheck(Check):
 
             if sev is None:
                 continue
+            classified.append((sig, sev, title, cause, message, topics, own_api))
+
+        # No remembered list yet (first poll, or the list was lost) means
+        # every line in this buffer is pre-existing. So does a buffer that
+        # shares nothing with the list we do have: those lines are not a
+        # continuation of what we already handled, and announcing them would
+        # re-send the router's old log.
+        had_log = "log" in mem
+        seen = mem.setdefault("log", [])
+        known = set(seen)
+        last_known = -1
+        for i, item in enumerate(classified):
+            if item[0] in known:
+                last_known = i
+        absorb = seeding or not had_log or (last_known < 0 and bool(known))
+
+        for i, (sig, sev, title, cause, message, topics, own_api) in enumerate(
+                classified):
             if not _remember(mem, "log", sig):
                 continue
-            if seeding:
-                continue  # silently baseline pre-existing entries
+            # At or before a line we have already handled: still in the
+            # buffer, but not new. Covers a signature that fell out of the
+            # remembered list while the line itself had not yet rotated away.
+            if absorb or i <= last_known:
+                continue
+            if own_api:
+                continue
             ctx.event(sig_key(sig), sev, title, detail=message, cause=cause,
                       facts={"topics": topics})
 
@@ -199,11 +274,15 @@ class SecurityCheck(Check):
             sig = short_hash(name, address, via)
             current[sig] = (name, address, via)
 
+        # No stored session list means this is the baseline, even when the
+        # rest of the check has already been initialized: the sessions that
+        # are open right now were not observed appearing.
+        had_sessions = "sessions" in mem
         previous = set(mem.get("sessions", []))
         for sig, (name, address, via) in current.items():
             if sig in previous:
                 continue
-            if not seeding:
+            if not seeding and had_sessions and not _own_api_login(dev, name, via):
                 external = address and not ip_in_subnets(address, dev.lan_subnets)
                 sev = Severity.WARNING if external else Severity.INFO
                 where = f" from {address}" if address else ""

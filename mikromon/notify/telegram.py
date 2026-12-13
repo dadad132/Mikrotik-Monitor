@@ -5,11 +5,54 @@ from __future__ import annotations
 import json
 import logging
 import re
+import threading
+import time
 import urllib.request
 from dataclasses import dataclass
 from ..alert import Severity
 from .base import Notifier
 log = logging.getLogger(__name__)
+
+# How often a configured chat may be written to. 0 delivers each batch as it
+# happens. Anything else collects new alerts and sends them together, at most
+# once per window. Stored as seconds in auth.db. Missing means Instant, which
+# is what existing rows already do.
+FREQUENCIES = (
+    (0, "Instant"),
+    (300, "Every 5 min"),
+    (900, "Every 15 min"),
+    (1800, "Every 30 min"),
+    (3600, "Hourly"),
+    (21600, "Every 6 hours"),
+    (86400, "Daily"),
+)
+DEFAULT_FREQUENCY = 0
+_FREQUENCY_LABELS = {seconds: label for seconds, label in FREQUENCIES}
+
+
+def frequency_choice(value):
+    """(seconds, label) when `value` is one of the choices, else None."""
+    try:
+        seconds = int(str(value).strip())
+    except (TypeError, ValueError):
+        return None
+    label = _FREQUENCY_LABELS.get(seconds)
+    if label is None:
+        return None
+    return seconds, label
+
+
+def frequency_seconds(value, default=DEFAULT_FREQUENCY) -> int:
+    choice = frequency_choice(value)
+    return choice[0] if choice else int(default)
+
+
+def frequency_label(value) -> str:
+    choice = frequency_choice(value)
+    if choice:
+        return choice[1]
+    return _FREQUENCY_LABELS[frequency_seconds(value)]
+
 
 @dataclass
 class TelegramConfig:
@@ -17,6 +60,7 @@ class TelegramConfig:
     chat_ids: list
     min_severity: Severity = Severity.WARNING
     api_base: str = "https://api.telegram.org"
+    frequency: int = DEFAULT_FREQUENCY
 
 def _ids(v) -> list:
     """Convert list/tuple to [str(x).strip() for non-empty]; None/"" -> []; else split str(v) on commas and whitespace, drop empties."""
@@ -35,7 +79,8 @@ def parse_telegram(t) -> TelegramConfig | None:
     if not token or not ids:
         return None
     min_severity = Severity.parse(t.get("min_severity") or "WARNING", Severity.WARNING)
-    return TelegramConfig(bot_token=token, chat_ids=ids, min_severity=min_severity)
+    return TelegramConfig(bot_token=token, chat_ids=ids, min_severity=min_severity,
+                          frequency=frequency_seconds(t.get("frequency")))
 
 def effective_telegram(auth, fallback) -> dict | None:
     """Combine auth settings and fallback config."""
@@ -55,7 +100,8 @@ def effective_telegram(auth, fallback) -> dict | None:
                 "bot_token": token,
                 "chat_ids": ids,
                 "min_severity": Severity.parse(d.get("min_severity") or "WARNING", Severity.WARNING),
-                "api_base": "https://api.telegram.org"
+                "api_base": "https://api.telegram.org",
+                "frequency": frequency_seconds(d.get("frequency")),
             }
         return None
     if fallback is not None and fallback.bot_token and fallback.chat_ids:
@@ -63,7 +109,8 @@ def effective_telegram(auth, fallback) -> dict | None:
             "bot_token": fallback.bot_token,
             "chat_ids": fallback.chat_ids,
             "min_severity": fallback.min_severity,
-            "api_base": fallback.api_base
+            "api_base": fallback.api_base,
+            "frequency": frequency_seconds(getattr(fallback, "frequency", 0)),
         }
     return None
 
@@ -81,6 +128,65 @@ def format_message(alerts) -> str:
     if len(message) > 4000:
         message = message[:3999] + "…"
     return message
+
+
+def render_batch(alerts, interval=0) -> str:
+    """One Telegram message. A held batch of more than one alert says how many."""
+    text = format_message(alerts)
+    if int(interval or 0) > 0 and len(alerts) > 1:
+        text = f"{len(alerts)} new alerts\n\n{text}"
+        if len(text) > 4000:
+            text = text[:3999] + "…"
+    return text
+
+
+class AlertHold:
+    """In-memory digest queue for one destination.
+
+    Not written to disk. A restart constructs an empty hold, so alerts that
+    were waiting, and anything from before this process, are never dumped
+    out as a backlog. Once a batch is taken it is gone: a later flush cannot
+    send it again.
+    """
+
+    def __init__(self):
+        self.pending = []
+        self.held_since = None
+        self.last_sent = 0.0
+        self.has_sent = False
+
+    def add(self, alerts, now: float) -> None:
+        if not alerts:
+            return
+        if not self.pending:
+            self.held_since = now
+        self.pending.extend(alerts)
+
+    def take(self, interval: int, now: float) -> list:
+        """The alerts due to go out now, or [] when the window has not elapsed.
+
+        `interval` of 0 returns whatever is waiting. A positive interval waits
+        until that many seconds after the previous send, or after the oldest
+        alert still waiting when nothing has been sent yet.
+        """
+        if not self.pending:
+            return []
+        if int(interval or 0) > 0:
+            anchor = self.last_sent if self.has_sent else self.held_since
+            if anchor is None or now < anchor + int(interval):
+                return []
+        batch = self.pending
+        self.pending = []
+        self.held_since = None
+        self.last_sent = now
+        self.has_sent = True
+        return batch
+
+    def clear(self) -> None:
+        """Drop anything waiting. Used when Telegram is off, so turning it
+        back on does not deliver alerts from the gap."""
+        self.pending = []
+        self.held_since = None
 
 def platform_bot_token(auth, fallback=None) -> str:
     """The platform bot token, from Platform admin or the config.yaml fallback.
@@ -170,11 +276,18 @@ def send_message(bot_token, chat_id, text, *, api_base="https://api.telegram.org
 class TelegramNotifier(Notifier):
     name = "telegram"
 
-    def __init__(self, fallback=None, auth_db=None, settings=None, opener=None):
+    def __init__(self, fallback=None, auth_db=None, settings=None, opener=None,
+                 now_fn=None):
         self.fallback = fallback
         self.auth_db = auth_db
         self._fixed = settings
         self.opener = opener
+        self.now_fn = now_fn
+        self._hold = AlertHold()
+        self._lock = threading.Lock()
+
+    def _now(self) -> float:
+        return self.now_fn() if self.now_fn else time.time()
 
     def _settings(self):
         """Get effective Telegram settings."""
@@ -184,6 +297,7 @@ class TelegramNotifier(Notifier):
                 return None
             f["min_severity"] = Severity.parse(f.get("min_severity") or "WARNING", Severity.WARNING)
             f.setdefault("api_base", "https://api.telegram.org")
+            f["frequency"] = frequency_seconds(f.get("frequency"))
             return f
         if self.auth_db:
             try:
@@ -218,17 +332,39 @@ class TelegramNotifier(Notifier):
             raise first_exc
 
     def send(self, alerts):
-        """Send alerts via Telegram."""
+        """Accept new alerts and send whatever the frequency says is due.
+
+        Instant (the default, and every existing saved row) delivers this
+        batch now. Any other frequency holds it with alerts already waiting
+        and sends one message per window. Alerts that arrive while Telegram
+        is not configured are dropped, not kept to send when it is turned on.
+        """
         s = self._settings()
         if not s:
+            with self._lock:
+                self._hold.clear()
             return
         kept = [a for a in alerts if a.severity >= s["min_severity"]]
-        if not kept:
+        with self._lock:
+            self._hold.add(kept, self._now())
+        self.flush()
+
+    def flush(self):
+        """Send the held batch if its frequency window has elapsed."""
+        s = self._settings()
+        if not s:
+            with self._lock:
+                self._hold.clear()
             return
-        self._deliver(s, format_message(kept), False)
+        interval = frequency_seconds(s.get("frequency"))
+        with self._lock:
+            batch = self._hold.take(interval, self._now())
+        if not batch:
+            return
+        self._deliver(s, render_batch(batch, interval), False)
 
     def send_test(self):
-        """Send test message."""
+        """Send test message. Bypasses the frequency hold."""
         s = self._settings()
         if not s:
             raise RuntimeError("Telegram is not set up")

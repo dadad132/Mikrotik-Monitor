@@ -38,6 +38,9 @@ _FLEET_OUTAGE_FRACTION = 0.6
 _FLEET_OUTAGE_MIN_DEVICES = 3
 _CYCLE_BUDGET_FLOOR = 30
 
+# Not a stored "since": a condition that was not already open at startup.
+_WAS_NOT_OPEN = object()
+
 # How soon to re-ask a router that REFUSED the update check. Short enough
 # that a momentary refusal costs minutes rather than a day, long enough
 # that a router which always refuses is not asked on every poll.
@@ -122,11 +125,19 @@ class Engine:
         # dashboard even though they're gone from the Devices tab.
         if self.devices_store is not None and self.metrics is not None:
             self.metrics.keep_only(known)
-        # Startup grace period: suppress alert emails right after the monitor
+        # Startup grace period: suppress alerts right after the monitor
         # (re)starts, since every device can look unreachable for a while as
-        # hub tunnels reconnect — that's not a real outage. Whatever's still
-        # unhealthy once the window elapses gets a proper alert then (see
-        # _maybe_resync_after_grace).
+        # hub tunnels reconnect — that's not a real outage. A condition that
+        # becomes unhealthy during the window and is still unhealthy when it
+        # ends is alerted then. One that was already open in the saved state
+        # is not logged or sent again (see _maybe_resync_after_grace).
+        self._open_at_start = {}
+        for device, dnode in (self.state.data.get("devices") or {}).items():
+            if not isinstance(dnode, dict):
+                continue
+            for key, cond in (dnode.get("conditions") or {}).items():
+                if isinstance(cond, dict) and cond.get("status") == "problem":
+                    self._open_at_start[(device, key)] = cond.get("since")
         self._start_ts = self.now_fn()
         self._grace_seconds = max(0, int(getattr(config, "startup_grace_minutes", 20))) * 60
         self._grace_resynced = self._grace_seconds == 0
@@ -167,27 +178,46 @@ class Engine:
         return self._grace_seconds > 0 and self.now_fn() - self._start_ts < self._grace_seconds
 
     def _maybe_resync_after_grace(self) -> None:
-        """Called once, right as the startup grace period ends: anything
-        still unhealthy at that point gets a fresh alert dispatched now,
-        since transition() only fires on a STATE CHANGE and won't naturally
-        re-announce a condition that was already "problem" (and suppressed)
-        throughout the grace window."""
+        """Called once, right as the startup grace period ends.
+
+        transition() only fires on a state change, so a condition that went
+        bad during the grace window (and was held back) would otherwise stay
+        silent. Those still-unhealthy conditions are announced now.
+
+        A condition that was already "problem" in the state loaded at
+        startup is the same incident the previous process already reported.
+        Announcing it again logs it as a new notification and sends it to
+        Telegram. It is left alone. If it clears and goes bad again, `since`
+        changes and it is a new incident.
+        """
         if self._grace_resynced or self._in_startup_grace():
             return
         self._grace_resynced = True
         still_down = []
+        quiet = 0
         for device, dnode in self.state.data.get("devices", {}).items():
-            for key, cond in dnode.get("conditions", {}).items():
-                if cond.get("status") == "problem":
-                    from .alert import Alert
-                    grace_min = self._grace_seconds // 60
-                    still_down.append(Alert(
-                        device, key,
-                        Severity(cond.get("severity", Severity.WARNING)),
-                        cond.get("title") or f"{key} is still unhealthy",
-                        detail=f"Still unresolved after the {grace_min}-minute "
-                              f"startup grace period.",
-                        recovery=False, ts=self.now_fn()))
+            if not isinstance(dnode, dict):
+                continue
+            for key, cond in (dnode.get("conditions") or {}).items():
+                if not isinstance(cond, dict) or cond.get("status") != "problem":
+                    continue
+                prior = self._open_at_start.get((device, key), _WAS_NOT_OPEN)
+                if prior is not _WAS_NOT_OPEN and cond.get("since") == prior:
+                    quiet += 1
+                    continue
+                from .alert import Alert
+                grace_min = self._grace_seconds // 60
+                still_down.append(Alert(
+                    device, key,
+                    Severity(cond.get("severity", Severity.WARNING)),
+                    cond.get("title") or f"{key} is still unhealthy",
+                    detail=f"Still unresolved after the {grace_min}-minute "
+                          f"startup grace period.",
+                    recovery=False, ts=self.now_fn()))
+        if quiet:
+            log.info("Startup grace ended; not re-logging or re-sending %d "
+                     "condition(s) that were already open before this start",
+                     quiet)
         if still_down:
             log.info("Startup grace period ended; %d condition(s) still "
                      "unhealthy, alerting now", len(still_down))
@@ -425,6 +455,7 @@ class Engine:
         self.dispatch(batch)
         self._prune_if_due()
         self._maybe_resync_after_grace()
+        self._flush_notifiers()
         self.state.save()
         self._check_scheduled_reports()
         return batch
@@ -699,3 +730,22 @@ class Engine:
                 notifier.send(alerts)
             except Exception:  # noqa: BLE001
                 log.exception("Notifier '%s' failed", notifier.name)
+
+    def _flush_notifiers(self) -> None:
+        """Let a notifier send a digest whose interval has elapsed.
+
+        Called even when this poll produced no new alerts, so a held batch
+        is not stuck waiting for the next event. Skipped during the startup
+        grace window and in a dry run, which must not deliver anything.
+        """
+        if self.dry_run or self._in_startup_grace():
+            return
+        for notifier in self.notifiers or []:
+            flush = getattr(notifier, "flush", None)
+            if flush is None:
+                continue
+            try:
+                flush()
+            except Exception:  # noqa: BLE001
+                log.exception("Notifier '%s' flush failed",
+                              getattr(notifier, "name", "?"))

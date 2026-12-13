@@ -1427,23 +1427,29 @@ class AuthStore:
     def get_org_telegram(self, org_id: int) -> dict:
         """This org's Telegram alert settings, or a disabled empty record.
 
-        Shape: {chat_ids: [str], enabled: bool, connect: {code, expires} | None}.
-        The platform bot token is never stored here.
+        Shape: {chat_ids, enabled, connect, frequency}. `frequency` is seconds
+        between Telegram messages (0 = instant). Older rows have no frequency
+        and read as instant. The platform bot token is never stored here.
         """
+        from .notify.telegram import frequency_seconds
         d = self._telegram_raw(org_id)
         ids = [str(x).strip() for x in (d.get("chat_ids") or [])
                if str(x).strip()]
         connect = d.get("connect") if isinstance(d.get("connect"), dict) else None
         return {"chat_ids": ids, "enabled": bool(d.get("enabled")),
-                "connect": connect}
+                "connect": connect,
+                "frequency": frequency_seconds(d.get("frequency"))}
 
     def set_org_telegram(self, org_id: int, *, chat_ids=None, enabled=None,
-                         connect=_UNSET) -> dict:
+                         connect=_UNSET, frequency=_UNSET) -> dict:
         """Merge and seal this org's Telegram settings. Omitted fields stay.
 
         `connect` is the pending deep-link claim ({code, expires}). Pass None
         to clear a used or expired code. Pass chat_ids=[] to disconnect.
+        `frequency` is one of the Telegram interval choices, in seconds;
+        0 sends each batch immediately. An unknown value is ignored.
         """
+        from .notify.telegram import frequency_choice
         cur = self.get_org_telegram(org_id)
         if chat_ids is not None:
             seen, ids = set(), []
@@ -1457,7 +1463,12 @@ class AuthStore:
             cur["enabled"] = bool(enabled)
         if connect is not _UNSET:
             cur["connect"] = connect
-        payload = {"chat_ids": cur["chat_ids"], "enabled": cur["enabled"]}
+        if frequency is not _UNSET:
+            choice = frequency_choice(frequency)
+            if choice is not None:
+                cur["frequency"] = choice[0]
+        payload = {"chat_ids": cur["chat_ids"], "enabled": cur["enabled"],
+                   "frequency": int(cur.get("frequency") or 0)}
         if cur.get("connect"):
             payload["connect"] = cur["connect"]
         sealed = self._seal_telegram_blob(payload)
