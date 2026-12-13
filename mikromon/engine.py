@@ -614,10 +614,18 @@ class Engine:
             # to know their router is off. One failing must not stop the
             # other, which is why it is its own try.
             if hasattr(n, "check_outage_reminders"):
-                try:
-                    n.check_outage_reminders(self.state, self.devices_store)
-                except Exception:  # noqa: BLE001
-                    log.exception("outage reminder failed for %s", n.name)
+                # Telegram follow-ups are reminders, not the initial alert.
+                # During startup grace and a dry run nothing is delivered
+                # (same as dispatch), so a site that was already down is not
+                # announced just because this process started. Email
+                # reminders do not use this flag and are unchanged.
+                quiet = ((self.dry_run or self._in_startup_grace())
+                         and getattr(n, "reminders_wait_for_grace", False))
+                if not quiet:
+                    try:
+                        n.check_outage_reminders(self.state, self.devices_store)
+                    except Exception:  # noqa: BLE001
+                        log.exception("outage reminder failed for %s", n.name)
             # An account three months suspended with nobody having asked
             # about it. Its own try, so one failing pass does not take the
             # others down with it.
@@ -732,11 +740,12 @@ class Engine:
                 log.exception("Notifier '%s' failed", notifier.name)
 
     def _flush_notifiers(self) -> None:
-        """Let a notifier send a digest whose interval has elapsed.
+        """Let a notifier finish anything it still holds between polls.
 
-        Called even when this poll produced no new alerts, so a held batch
-        is not stuck waiting for the next event. Skipped during the startup
-        grace window and in a dry run, which must not deliver anything.
+        Telegram does not use this: the first alert is sent in send(), and
+        "still offline" reminders run from check_outage_reminders. Kept for
+        a notifier that still batches. Skipped during the startup grace
+        window and in a dry run, which must not deliver anything.
         """
         if self.dry_run or self._in_startup_grace():
             return
