@@ -7,8 +7,10 @@ from __future__ import annotations
 
 from html import escape
 
-from .notify.telegram import (FREQUENCIES, TelegramNotifier, _ids,
-                              effective_telegram, frequency_seconds)
+from .notify.telegram import (FOLLOWUP_PRESETS, TelegramNotifier, _ids,
+                              effective_telegram, followup_custom_fields,
+                              followup_every, followup_from_form,
+                              followup_saved_text, frequency_seconds)
 
 SEVERITIES = ("INFO", "WARNING", "CRITICAL")
 
@@ -18,14 +20,15 @@ def esc(s) -> str:
 
 
 def frequency_controls(current, csrf: str, action: str) -> str:
-    """One-click frequency buttons. The active choice is filled in.
+    """Follow-up reminder controls: presets plus a custom time.
 
-    A separate form from the token/chat-id save, so picking a frequency does
-    not resubmit those fields. `action` is the form's POST path.
+    A separate form from the token/chat-id save, so picking a time does not
+    resubmit those fields. `action` is the form's POST path. The initial
+    alert is not controlled here; the copy says it always goes immediately.
     """
     cur = frequency_seconds(current)
     buttons = []
-    for seconds, label in FREQUENCIES:
+    for seconds, label in FOLLOWUP_PRESETS:
         on = seconds == cur
         style = (
             "background:var(--accent-fill,#1d4ed8);color:#fff;"
@@ -38,6 +41,18 @@ def frequency_controls(current, csrf: str, action: str) -> str:
             f'aria-pressed="{"true" if on else "false"}" '
             f'style="{style};padding:6px 10px;border-radius:7px;'
             f'cursor:pointer;font:inherit;font-size:13px">{esc(label)}</button>')
+    amount, unit = followup_custom_fields(cur)
+    custom_on = cur not in {s for s, _ in FOLLOWUP_PRESETS}
+    min_sel = " selected" if unit == "minutes" else ""
+    hr_sel = " selected" if unit == "hours" else ""
+    custom_style = (
+        "margin-top:10px;padding:8px 10px;border-radius:8px;"
+        "border:1px solid var(--accent-fill,#1d4ed8);"
+        "background:var(--accent-soft,#eff6ff)"
+        if custom_on else "margin-top:10px")
+    custom_note = (
+        f'<p style="margin:0 0 8px"><b>Custom time is active:</b> every '
+        f'{esc(followup_every(cur))}.</p>' if custom_on else "")
     if action == "/account/telegram":
         which = '<input type="hidden" name="action" value="frequency">'
     else:
@@ -46,13 +61,37 @@ def frequency_controls(current, csrf: str, action: str) -> str:
         f'<form method="POST" action="{esc(action)}" style="margin:0 0 14px">'
         f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
         f'{which}'
-        f'<div style="margin:0 0 6px;font-weight:600">How often</div>'
-        f'<p class="muted" style="margin:0 0 8px">The highlighted choice is '
-        f'active. Click another to switch. Instant sends each new alert as it '
-        f'happens. The others collect new alerts and send them together, at '
-        f'most once per period. Alerts already sent are not sent again, and '
-        f'ones from before Telegram was turned on are not sent either.</p>'
+        f'<div style="margin:0 0 6px;font-weight:600">Follow-up reminders</div>'
+        f'<p style="margin:0 0 8px">The first alert always goes out '
+        f'immediately. This sets how often a reminder is sent while a site '
+        f'stays down.</p>'
+        f'<p class="muted" style="margin:0 0 8px">A site going down, coming '
+        f'back online, switching WAN, or raising a new alert is sent as soon '
+        f'as it happens. Nothing here delays that. The buttons below choose '
+        f'how often Telegram repeats that the site is still offline, and for '
+        f'how long, until it comes back. Off sends only the first alert.</p>'
         f'<div style="display:flex;flex-wrap:wrap;gap:6px">{"".join(buttons)}'
+        f'</div>'
+        f'<div style="{custom_style}">'
+        f'{custom_note}'
+        f'<div style="margin:0 0 6px;font-weight:600">Custom time</div>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">'
+        f'<input name="followup_amount" value="{esc(amount)}" type="number" '
+        f'min="1" max="10080" step="1" inputmode="numeric" '
+        f'placeholder="e.g. 45" aria-label="Custom follow-up time" '
+        f'style="width:7em">'
+        f'<select name="followup_unit" aria-label="Custom follow-up unit">'
+        f'<option value="minutes"{min_sel}>minutes</option>'
+        f'<option value="hours"{hr_sel}>hours</option></select>'
+        f'<button type="submit" name="frequency_custom" value="1" '
+        f'aria-pressed="{"true" if custom_on else "false"}" '
+        f'style="padding:6px 10px;border-radius:7px;cursor:pointer;'
+        f'font:inherit;font-size:13px;font-weight:600;'
+        f'background:var(--surface,#fff);color:var(--text,#1e293b);'
+        f'border:1px solid var(--border,#cbd5e1)">Save custom time</button>'
+        f'</div>'
+        f'<p class="muted" style="margin:6px 0 0">At least 1 minute, at most '
+        f'7 days. A whole number of minutes or hours.</p>'
         f'</div></form>')
 
 
@@ -108,13 +147,12 @@ def save_from_form(auth, flat) -> str:
     old = auth.get_setting("telegram")
     old = old if isinstance(old, dict) else {}
     if flat.get("set_frequency") == "1":
-        from .notify.telegram import frequency_choice
-        choice = frequency_choice(flat.get("frequency"))
-        if choice is None:
-            return "Choose one of the listed frequencies."
-        old["frequency"] = choice[0]
+        seconds, err = followup_from_form(flat)
+        if err:
+            return err
+        old["frequency"] = seconds
         auth.set_setting("telegram", old)
-        return f"Telegram alerts will be sent: {choice[1]}."
+        return followup_saved_text(seconds)
     token = (flat.get("bot_token") or "").strip() or old.get("bot_token", "")
     sev = (flat.get("min_severity") or "WARNING").upper()
     auth.set_setting("telegram", {

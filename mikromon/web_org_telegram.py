@@ -180,16 +180,17 @@ def save_from_form(auth, org_id: int, flat) -> str:
 
 
 def save_frequency(auth, org_id: int, flat) -> tuple:
-    """Set how often this company is written to. (ok, message).
+    """Set how often this company is reminded while a site stays down.
 
-    Does not touch chat ids or the Enabled switch.
+    (ok, message). Does not touch chat ids or the Enabled switch. The first
+    alert is not affected: it is always sent immediately.
     """
-    from .notify.telegram import frequency_choice
-    choice = frequency_choice(flat.get("frequency"))
-    if choice is None:
-        return False, "Choose one of the listed frequencies."
-    auth.set_org_telegram(org_id, frequency=choice[0])
-    return True, f"Telegram alerts will be sent: {choice[1]}."
+    from .notify.telegram import followup_from_form, followup_saved_text
+    seconds, err = followup_from_form(flat)
+    if err:
+        return False, err
+    auth.set_org_telegram(org_id, frequency=seconds)
+    return True, followup_saved_text(seconds)
 
 
 def settings_box(auth, org_id: int, csrf: str, fallback=None,

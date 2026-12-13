@@ -1428,8 +1428,11 @@ class AuthStore:
         """This org's Telegram alert settings, or a disabled empty record.
 
         Shape: {chat_ids, enabled, connect, frequency}. `frequency` is seconds
-        between Telegram messages (0 = instant). Older rows have no frequency
-        and read as instant. The platform bot token is never stored here.
+        between follow-up reminders while a site stays down (0 = off, the
+        first alert only). Older rows have no frequency and read as off,
+        which is what "instant, and nothing repeated" already did. A value
+        saved by the previous preset list (including 5 minutes) is kept.
+        The platform bot token is never stored here.
         """
         from .notify.telegram import frequency_seconds
         d = self._telegram_raw(org_id)
@@ -1446,8 +1449,9 @@ class AuthStore:
 
         `connect` is the pending deep-link claim ({code, expires}). Pass None
         to clear a used or expired code. Pass chat_ids=[] to disconnect.
-        `frequency` is one of the Telegram interval choices, in seconds;
-        0 sends each batch immediately. An unknown value is ignored.
+        `frequency` is the follow-up interval in seconds: 0 for off, or any
+        whole number of minutes from 1 minute through 7 days. The first
+        alert is always immediate. An unknown value is ignored.
         """
         from .notify.telegram import frequency_choice
         cur = self.get_org_telegram(org_id)

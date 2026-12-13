@@ -17,16 +17,17 @@ import time
 
 from .base import Notifier
 from .org_email import _should_notify
-from .telegram import (AlertHold, frequency_seconds, platform_bot_token,
-                       render_batch, send_message)
+from .telegram import (FollowUpClock, _state_data, format_message,
+                       frequency_seconds, platform_bot_token, render_followup,
+                       send_message)
 
 log = logging.getLogger(__name__)
 
 
-def format_org_message(org_name: str, alerts, interval=0) -> str:
+def format_org_message(org_name: str, alerts) -> str:
     """A readable Telegram message for one organisation's alerts."""
     head = org_name.strip() if org_name else "Easy MikroTik"
-    body = render_batch(alerts, interval)
+    body = format_message(alerts)
     text = f"{head}\n\n{body}" if body else head
     if len(text) > 4000:
         text = text[:3999] + "…"
@@ -37,6 +38,8 @@ class OrgTelegramNotifier(Notifier):
     """Delivers the same org-scoped alerts as email, over Telegram."""
 
     name = "org_telegram"
+    # See TelegramNotifier: no follow-up during startup grace or a dry run.
+    reminders_wait_for_grace = True
 
     def __init__(self, auth_db_path: str, devices_db_path: str,
                  fallback=None, billing_db: str | None = None, opener=None,
@@ -47,14 +50,14 @@ class OrgTelegramNotifier(Notifier):
         self._billing_db = billing_db
         self.opener = opener
         self.now_fn = now_fn
-        self._holds: dict[int, AlertHold] = {}
+        self._clocks: dict[int, FollowUpClock] = {}
         self._lock = threading.Lock()
 
     def _now(self) -> float:
         return self.now_fn() if self.now_fn else time.time()
 
-    def _hold(self, org_id: int) -> AlertHold:
-        return self._holds.setdefault(int(org_id), AlertHold())
+    def _clock(self, org_id: int) -> FollowUpClock:
+        return self._clocks.setdefault(int(org_id), FollowUpClock())
 
     def _suspended_orgs(self) -> set:
         """Same rule as email: a suspended company is not told about its WAN."""
@@ -72,17 +75,12 @@ class OrgTelegramNotifier(Notifier):
             return set()
 
     def send(self, alerts) -> None:
-        """Accept new alerts and send whatever each org's frequency allows.
+        """Send these alerts now, to each org that has Telegram on.
 
-        Instant (the default) delivers this batch now. A longer frequency
-        holds the alerts and sends one message per window. Alerts for an
-        org that has Telegram off are not kept: turning it on later must
-        not replay them.
+        The follow-up interval does not delay this. Alerts for an org that
+        has Telegram off are not kept: turning it on later must not replay
+        them.
         """
-        self._enqueue(alerts)
-        self.flush()
-
-    def _enqueue(self, alerts) -> None:
         targets = [a for a in alerts if _should_notify(a)]
         if not targets:
             return
@@ -99,8 +97,8 @@ class OrgTelegramNotifier(Notifier):
             token = platform_bot_token(auth, self._fallback)
             if not token:
                 with self._lock:
-                    for hold in self._holds.values():
-                        hold.clear()
+                    for clock in self._clocks.values():
+                        clock.clear()
                 return
             suspended = self._suspended_orgs()
             by_org: dict[int, list] = {}
@@ -109,29 +107,37 @@ class OrgTelegramNotifier(Notifier):
                 if org_id is None:
                     continue
                 by_org.setdefault(int(org_id), []).append(a)
-            now = self._now()
-            with self._lock:
-                for org_id, org_alerts in by_org.items():
-                    hold = self._hold(org_id)
-                    if org_id in suspended:
-                        hold.clear()
-                        continue
-                    cfg = auth.get_org_telegram(org_id)
-                    if not cfg.get("enabled") or not cfg.get("chat_ids"):
-                        hold.clear()
-                        continue
-                    hold.add(org_alerts, now)
+            for org_id, org_alerts in by_org.items():
+                if org_id in suspended:
+                    with self._lock:
+                        self._clock(org_id).clear()
+                    continue
+                cfg = auth.get_org_telegram(org_id)
+                if not cfg.get("enabled") or not cfg.get("chat_ids"):
+                    with self._lock:
+                        self._clock(org_id).clear()
+                    continue
+                org = auth.org(org_id) or {}
+                text = format_org_message(org.get("name") or "", org_alerts)
+                self._deliver(token, cfg["chat_ids"], text)
         finally:
             ds.close()
             auth.close()
 
-    def flush(self) -> None:
-        """Send each org's held batch whose frequency window has elapsed."""
-        with self._lock:
-            pending_ids = [i for i, hold in self._holds.items() if hold.pending]
-        if not pending_ids:
+    def check_outage_reminders(self, state, devices_store) -> None:
+        """Remind each org, at its own interval, while its sites stay down.
+
+        Same poll-loop hook as the email outage reminder, and the same idea
+        of reading who is down from live state rather than from what we
+        managed to send earlier. Each company has its own clock and its own
+        interval. Off, a suspended company, and Telegram being switched off
+        send nothing and forget the clock, so turning it back on does not
+        dump a reminder in that moment.
+        """
+        if devices_store is None:
             return
         from ..auth import AuthStore
+        from .org_email import offline_devices
         try:
             auth = AuthStore(self._auth_db)
         except Exception as exc:  # noqa: BLE001
@@ -142,42 +148,60 @@ class OrgTelegramNotifier(Notifier):
             token = platform_bot_token(auth, self._fallback)
             if not token:
                 with self._lock:
-                    for hold in self._holds.values():
-                        hold.clear()
+                    for clock in self._clocks.values():
+                        clock.clear()
                 return
             suspended = self._suspended_orgs()
+            data = _state_data(state)
             now = self._now()
-            for org_id in pending_ids:
+            seen = set()
+            for org in auth.list_orgs_summary():
+                org_id = int(org["id"])
+                seen.add(org_id)
                 cfg = auth.get_org_telegram(org_id)
-                if (org_id in suspended or not cfg.get("enabled")
-                        or not cfg.get("chat_ids")):
-                    with self._lock:
-                        self._hold(org_id).clear()
-                    continue
                 interval = frequency_seconds(cfg.get("frequency"))
-                with self._lock:
-                    batch = self._hold(org_id).take(interval, now)
-                if not batch:
+                if (org_id in suspended or interval <= 0
+                        or not cfg.get("enabled") or not cfg.get("chat_ids")):
+                    with self._lock:
+                        self._clock(org_id).clear()
                     continue
-                org = auth.org(org_id) or {}
-                text = format_org_message(org.get("name") or "", batch, interval)
-                self._deliver(token, cfg["chat_ids"], text)
+                names = devices_store.names_for_org(org_id)
+                offline = offline_devices(names, data, now)
+                with self._lock:
+                    due = self._clock(org_id).due(offline, interval, now)
+                if not due:
+                    continue
+                text = render_followup(due, interval, org.get("name") or "")
+                if self._deliver(token, cfg["chat_ids"], text):
+                    with self._lock:
+                        self._clock(org_id).mark_sent(
+                            [d["name"] for d in due], now)
+                    log.info("org telegram follow-up: %d site(s) still down "
+                             "at '%s'", len(due), org.get("name") or org_id)
+            with self._lock:
+                for stale in list(self._clocks):
+                    if stale not in seen:
+                        self._clocks.pop(stale, None)
         finally:
             auth.close()
 
     def send_test(self) -> None:
         pass  # the Settings button calls send_org_test() with the org's chats
 
-    def _deliver(self, token: str, chat_ids, text: str) -> None:
+    def _deliver(self, token: str, chat_ids, text: str) -> bool:
+        """True when at least one chat accepted the message."""
+        sent_any = False
         for chat_id in chat_ids:
             try:
                 send_message(token, chat_id, text, opener=self.opener)
+                sent_any = True
             except Exception as exc:  # noqa: BLE001
                 # The token is never interpolated. type(exc).__name__ only:
                 # a URLError's message can echo the request URL, which
                 # contains the token.
                 log.warning("org telegram send to chat %s failed: %s",
                             chat_id, type(exc).__name__)
+        return sent_any
 
 
 def send_org_test(auth, org_id: int, fallback=None, opener=None) -> tuple:
