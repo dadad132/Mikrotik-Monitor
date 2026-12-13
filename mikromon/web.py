@@ -18654,6 +18654,10 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 ok, text = send_org_test(auth, org_id, telegram_cfg)
                 return self._redirect("/account?" + ("ok=" if ok else "error=")
                                       + quote(text) + "#telegram")
+            if action == "frequency":
+                ok, text = _org_telegram.save_frequency(auth, org_id, flat)
+                return self._redirect("/account?" + ("ok=" if ok else "error=")
+                                      + quote(text) + "#telegram")
             text = _org_telegram.save_from_form(auth, org_id, flat)
             return self._redirect("/account?ok=" + quote(text) + "#telegram")
 

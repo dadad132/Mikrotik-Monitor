@@ -7,13 +7,53 @@ from __future__ import annotations
 
 from html import escape
 
-from .notify.telegram import TelegramNotifier, _ids, effective_telegram
+from .notify.telegram import (FREQUENCIES, TelegramNotifier, _ids,
+                              effective_telegram, frequency_seconds)
 
 SEVERITIES = ("INFO", "WARNING", "CRITICAL")
 
 
 def esc(s) -> str:
     return escape(str(s), quote=True)
+
+
+def frequency_controls(current, csrf: str, action: str) -> str:
+    """One-click frequency buttons. The active choice is filled in.
+
+    A separate form from the token/chat-id save, so picking a frequency does
+    not resubmit those fields. `action` is the form's POST path.
+    """
+    cur = frequency_seconds(current)
+    buttons = []
+    for seconds, label in FREQUENCIES:
+        on = seconds == cur
+        style = (
+            "background:var(--accent-fill,#1d4ed8);color:#fff;"
+            "border:1px solid var(--accent-fill,#1d4ed8);font-weight:700"
+            if on else
+            "background:var(--surface,#fff);color:var(--text,#1e293b);"
+            "border:1px solid var(--border,#cbd5e1);font-weight:600")
+        buttons.append(
+            f'<button type="submit" name="frequency" value="{seconds}" '
+            f'aria-pressed="{"true" if on else "false"}" '
+            f'style="{style};padding:6px 10px;border-radius:7px;'
+            f'cursor:pointer;font:inherit;font-size:13px">{esc(label)}</button>')
+    if action == "/account/telegram":
+        which = '<input type="hidden" name="action" value="frequency">'
+    else:
+        which = '<input type="hidden" name="set_frequency" value="1">'
+    return (
+        f'<form method="POST" action="{esc(action)}" style="margin:0 0 14px">'
+        f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+        f'{which}'
+        f'<div style="margin:0 0 6px;font-weight:600">How often</div>'
+        f'<p class="muted" style="margin:0 0 8px">The highlighted choice is '
+        f'active. Click another to switch. Instant sends each new alert as it '
+        f'happens. The others collect new alerts and send them together, at '
+        f'most once per period. Alerts already sent are not sent again, and '
+        f'ones from before Telegram was turned on are not sent either.</p>'
+        f'<div style="display:flex;flex-wrap:wrap;gap:6px">{"".join(buttons)}'
+        f'</div></form>')
 
 
 def settings_box(tg, csrf, source="") -> str:
@@ -39,6 +79,7 @@ def settings_box(tg, csrf, source="") -> str:
         'Create a bot with @BotFather, send it one message, then enter its '
         'token and your chat id. Leave empty to use the telegram: block in '
         'config.yaml.</p>' + src +
+        frequency_controls(t.get("frequency"), csrf, "/superadmin/telegram") +
         '<form method="POST" action="/superadmin/telegram">'
         f'<input type="hidden" name="csrf" value="{c}">'
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,'
@@ -66,13 +107,22 @@ def save_from_form(auth, flat) -> str:
         return "Telegram settings cleared."
     old = auth.get_setting("telegram")
     old = old if isinstance(old, dict) else {}
+    if flat.get("set_frequency") == "1":
+        from .notify.telegram import frequency_choice
+        choice = frequency_choice(flat.get("frequency"))
+        if choice is None:
+            return "Choose one of the listed frequencies."
+        old["frequency"] = choice[0]
+        auth.set_setting("telegram", old)
+        return f"Telegram alerts will be sent: {choice[1]}."
     token = (flat.get("bot_token") or "").strip() or old.get("bot_token", "")
     sev = (flat.get("min_severity") or "WARNING").upper()
     auth.set_setting("telegram", {
         "bot_token": token,
         "chat_ids": _ids(flat.get("chat_ids")),
         "min_severity": sev if sev in SEVERITIES else "WARNING",
-        "enabled": flat.get("enabled") == "1"})
+        "enabled": flat.get("enabled") == "1",
+        "frequency": frequency_seconds(old.get("frequency"))})
     return "Telegram settings saved."
 
 

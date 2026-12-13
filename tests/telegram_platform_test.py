@@ -90,7 +90,7 @@ try:
     s = auth.get_setting("telegram")
     check("settings saved with parsed chat ids and severity",
           s == {"bot_token": "111:SECRETTOKEN", "chat_ids": ["42", "43"],
-                "min_severity": "CRITICAL", "enabled": True})
+                "min_severity": "CRITICAL", "enabled": True, "frequency": 0})
     raw = auth.db.execute("SELECT value FROM platform_settings "
                           "WHERE key='telegram'").fetchone()[0]
     check("token is sealed in the database", "SECRETTOKEN" not in raw)
