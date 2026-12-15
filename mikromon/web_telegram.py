@@ -117,7 +117,10 @@ def settings_box(tg, csrf, source="") -> str:
         '<p class="muted">Send router-down and failover alerts to Telegram. '
         'Create a bot with @BotFather, send it one message, then enter its '
         'token and your chat id. Leave empty to use the telegram: block in '
-        'config.yaml.</p>' + src +
+        'config.yaml. A chat id that a company has saved under Account is '
+        'not sent other companies\' routers, even when that same id is '
+        'listed here. Add a separate chat if this one should see every '
+        'router.</p>' + src +
         frequency_controls(t.get("frequency"), csrf, "/superadmin/telegram") +
         '<form method="POST" action="/superadmin/telegram">'
         f'<input type="hidden" name="csrf" value="{c}">'

@@ -30,8 +30,8 @@ def build_notifiers(config):
             alert_log_db=getattr(config, "alert_log_db", None),
             billing_db=(getattr(config, "billing", None) or {}).get("db")))
     # Telegram: Platform admin settings (auth.db) win over config.yaml; a
-    # no-op while neither is set. This is the platform-wide channel and is
-    # unchanged by per-org chats.
+    # no-op while neither is set. Chat ids a company has saved are not a
+    # fleet-wide destination — those chats are served per company below.
     if getattr(config, "telegram", None) or getattr(config, "auth_db", None):
         notifiers.append(TelegramNotifier(
             getattr(config, "telegram", None),
