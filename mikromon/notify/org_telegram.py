@@ -52,12 +52,39 @@ class OrgTelegramNotifier(Notifier):
         self.now_fn = now_fn
         self._clocks: dict[int, FollowUpClock] = {}
         self._lock = threading.Lock()
+        self._shared_noted: set = set()
 
     def _now(self) -> float:
         return self.now_fn() if self.now_fn else time.time()
 
     def _clock(self, org_id: int) -> FollowUpClock:
         return self._clocks.setdefault(int(org_id), FollowUpClock())
+
+    def _exclusive_chats(self, owners: dict, org_id: int, chat_ids) -> list:
+        """Chats that belong to this company and to nobody else.
+
+        A chat saved on two companies would otherwise receive both
+        companies' routers. Until it is connected to only one, neither
+        company's alerts go there. A chat missing from the index is this
+        company's: we just read it off their row.
+        """
+        org_id = int(org_id)
+        ok = []
+        shared = []
+        for cid in chat_ids or []:
+            who = owners.get(str(cid).strip(), set())
+            if not who or who == {org_id}:
+                ok.append(cid)
+            else:
+                shared.append(str(cid).strip())
+        for cid in shared:
+            if cid in self._shared_noted:
+                continue
+            self._shared_noted.add(cid)
+            log.warning(
+                "telegram chat %s is connected to more than one company; "
+                "not sending until it is connected to only one", cid)
+        return ok
 
     def _suspended_orgs(self) -> set:
         """Same rule as email: a suspended company is not told about its WAN."""
@@ -101,8 +128,12 @@ class OrgTelegramNotifier(Notifier):
                         clock.clear()
                 return
             suspended = self._suspended_orgs()
+            owners = auth.telegram_chat_owners()
             by_org: dict[int, list] = {}
             for a in targets:
+                # No row in the device store means no company. Do not hand
+                # that router to every company; the platform channel may
+                # still tell the operator.
                 org_id = ds.org_of(a.device)
                 if org_id is None:
                     continue
@@ -113,13 +144,15 @@ class OrgTelegramNotifier(Notifier):
                         self._clock(org_id).clear()
                     continue
                 cfg = auth.get_org_telegram(org_id)
-                if not cfg.get("enabled") or not cfg.get("chat_ids"):
+                chats = self._exclusive_chats(
+                    owners, org_id, cfg.get("chat_ids"))
+                if not cfg.get("enabled") or not chats:
                     with self._lock:
                         self._clock(org_id).clear()
                     continue
                 org = auth.org(org_id) or {}
                 text = format_org_message(org.get("name") or "", org_alerts)
-                self._deliver(token, cfg["chat_ids"], text)
+                self._deliver(token, chats, text)
         finally:
             ds.close()
             auth.close()
@@ -152,6 +185,7 @@ class OrgTelegramNotifier(Notifier):
                         clock.clear()
                 return
             suspended = self._suspended_orgs()
+            owners = auth.telegram_chat_owners()
             data = _state_data(state)
             now = self._now()
             seen = set()
@@ -160,8 +194,10 @@ class OrgTelegramNotifier(Notifier):
                 seen.add(org_id)
                 cfg = auth.get_org_telegram(org_id)
                 interval = frequency_seconds(cfg.get("frequency"))
+                chats = self._exclusive_chats(
+                    owners, org_id, cfg.get("chat_ids"))
                 if (org_id in suspended or interval <= 0
-                        or not cfg.get("enabled") or not cfg.get("chat_ids")):
+                        or not cfg.get("enabled") or not chats):
                     with self._lock:
                         self._clock(org_id).clear()
                     continue
@@ -172,7 +208,7 @@ class OrgTelegramNotifier(Notifier):
                 if not due:
                     continue
                 text = render_followup(due, interval, org.get("name") or "")
-                if self._deliver(token, cfg["chat_ids"], text):
+                if self._deliver(token, chats, text):
                     with self._lock:
                         self._clock(org_id).mark_sent(
                             [d["name"] for d in due], now)

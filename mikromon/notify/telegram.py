@@ -476,6 +476,45 @@ class TelegramNotifier(Notifier):
                 return effective_telegram(None, self.fallback)
         return effective_telegram(None, self.fallback)
 
+    def _company_chat_ids(self) -> set:
+        """Chat ids any company has saved, or an empty set if we cannot tell.
+
+        A failure here leaves the set empty, so the platform channel keeps
+        its current recipients rather than going silent because auth.db
+        would not open. The steady state is what stops a company chat
+        seeing the whole fleet.
+        """
+        if not self.auth_db:
+            return set()
+        try:
+            from ..auth import AuthStore
+            auth = AuthStore(self.auth_db)
+            try:
+                return set(auth.telegram_chat_owners())
+            finally:
+                auth.close()
+        except Exception as exc:  # noqa: BLE001
+            log.warning("telegram company chats unreadable: %s",
+                        type(exc).__name__)
+            return set()
+
+    def _platform_chats(self, chat_ids) -> list:
+        """Platform recipients that are not a company's chat.
+
+        Super Admin → Platform → Telegram alerts may list the same chat a
+        company connected under Account → Company details. That chat must
+        not receive every router on the platform. OrgTelegramNotifier sends
+        it only that company's own routers, and nothing at all while that
+        company is suspended. A chat listed only here is the operator's
+        channel and still hears about every device, including a suspended
+        company's, so cutting a customer off does not hide the outage from
+        the person running the platform.
+        """
+        claimed = self._company_chat_ids()
+        if not claimed:
+            return list(chat_ids or [])
+        return [c for c in (chat_ids or []) if str(c).strip() not in claimed]
+
     def _deliver(self, s, text, raise_first) -> bool:
         """Deliver message to all chat IDs. True when at least one accepted it."""
         first_exc = None
@@ -514,7 +553,12 @@ class TelegramNotifier(Notifier):
         kept = [a for a in alerts if a.severity >= s["min_severity"]]
         if not kept:
             return
-        self._deliver(s, format_message(kept), False)
+        dest = self._platform_chats(s.get("chat_ids"))
+        if not dest:
+            return
+        delivered = dict(s)
+        delivered["chat_ids"] = dest
+        self._deliver(delivered, format_message(kept), False)
 
     def check_outage_reminders(self, state, _devices_store=None) -> None:
         """Remind while a device stays unreachable.
@@ -541,6 +585,17 @@ class TelegramNotifier(Notifier):
             with self._lock:
                 self._followups.clear()
             return
+        dest = self._platform_chats(s.get("chat_ids"))
+        if not dest:
+            # No operator chat. Company chats are reminded by
+            # OrgTelegramNotifier, on that company's own clock. Clearing
+            # here means adding an operator chat later does not dump a
+            # reminder in that same moment.
+            with self._lock:
+                self._followups.clear()
+            return
+        s = dict(s)
+        s["chat_ids"] = dest
         from .org_email import offline_devices
         data = _state_data(state)
         now = self._now()

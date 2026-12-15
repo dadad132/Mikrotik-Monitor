@@ -1444,11 +1444,13 @@ class AuthStore:
                 "frequency": frequency_seconds(d.get("frequency"))}
 
     def set_org_telegram(self, org_id: int, *, chat_ids=None, enabled=None,
-                         connect=_UNSET, frequency=_UNSET) -> dict:
+                         connect=_UNSET, frequency=_UNSET, _claim=True) -> dict:
         """Merge and seal this org's Telegram settings. Omitted fields stay.
 
         `connect` is the pending deep-link claim ({code, expires}). Pass None
         to clear a used or expired code. Pass chat_ids=[] to disconnect.
+        Saving a chat id takes it off every other company: one chat belongs
+        to one company.
         `frequency` is the follow-up interval in seconds: 0 for off, or any
         whole number of minutes from 1 minute through 7 days. The first
         alert is always immediate. An unknown value is ignored.
@@ -1481,6 +1483,13 @@ class AuthStore:
                 "UPDATE orgs SET telegram = ? WHERE id = ?",
                 (sealed, int(org_id)))
             self.db.commit()
+        # A chat id is one company's. Saving it here takes it off every
+        # other company, so a second "Check connection" from the same
+        # Telegram chat cannot leave both companies delivering into it.
+        # `_claim=False` is the inner write that removes the id elsewhere;
+        # it must not claim again or the two calls would recurse.
+        if _claim and chat_ids is not None:
+            self.release_telegram_chats(int(org_id), cur["chat_ids"])
         return self.get_org_telegram(org_id)
 
     def pending_telegram_codes(self, now: float | None = None) -> dict:
@@ -1506,6 +1515,53 @@ class AuthStore:
             if code and expires >= now:
                 out[code] = r[0]
         return out
+
+    def telegram_chat_owners(self) -> dict:
+        """chat id -> the companies that have saved it.
+
+        Enabled or not. A chat listed on a company is that company's chat:
+        the platform broadcast must not use it, and a chat listed on two
+        companies is not a safe place to deliver either company's routers.
+        """
+        rows = self.db.execute(
+            "SELECT id, telegram FROM orgs "
+            "WHERE telegram IS NOT NULL AND telegram != ''").fetchall()
+        out: dict[str, set] = {}
+        for org_id, blob in rows:
+            ids = self._open_telegram_blob(blob or "").get("chat_ids") or []
+            for raw in ids:
+                cid = str(raw).strip()
+                if cid:
+                    out.setdefault(cid, set()).add(int(org_id))
+        return out
+
+    def release_telegram_chats(self, keep_org_id: int, chat_ids) -> None:
+        """Drop these chat ids from every company except `keep_org_id`.
+
+        Connecting a chat, or pasting it into a company's box, moves it.
+        The previous company keeps its other chats, its enabled switch, and
+        its follow-up interval.
+        """
+        drop = {str(c).strip() for c in (chat_ids or []) if str(c).strip()}
+        if not drop:
+            return
+        keep = int(keep_org_id)
+        import logging as _log
+        log = _log.getLogger(__name__)
+        for org in self.list_orgs_summary():
+            other = int(org["id"])
+            if other == keep:
+                continue
+            cfg = self.get_org_telegram(other)
+            current = list(cfg.get("chat_ids") or [])
+            kept = [c for c in current if c not in drop]
+            if kept == current:
+                continue
+            moved = sorted(set(current) - set(kept))
+            self.set_org_telegram(other, chat_ids=kept, _claim=False)
+            log.info(
+                "telegram chat %s now belongs to org %s; removed from org %s",
+                ", ".join(moved), keep, other)
 
     def get_report_schedule(self, org_id: int) -> str:
         row = self.db.execute(

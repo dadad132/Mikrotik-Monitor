@@ -91,7 +91,8 @@ def check_connection(auth, org_id: int, fallback=None, opener=None,
 
     Returns (ok, message). The code is single use: the first org whose check
     sees it wins, and the update is acknowledged so a second org cannot
-    claim the same tap.
+    claim the same tap. The chat itself is exclusive too: saving it here
+    removes it from every other company.
     """
     now = time.time() if now is None else now
     token = platform_bot_token(auth, fallback)
@@ -214,7 +215,9 @@ def settings_box(auth, org_id: int, csrf: str, fallback=None,
         note = ('<p class="muted" style="margin:0 0 12px">Uses the Telegram '
                 'bot already set up for this server, so you do not create '
                 'your own. Alerts go out when a site goes offline, comes '
-                'back online, or switches internet line.</p>')
+                'back online, or switches internet line. A chat can be '
+                'connected to one company only, and it only hears about '
+                'this company\'s routers.</p>')
         username = bot_username_cached(token, opener=opener)
         connect = cfg.get("connect") or {}
         code = str(connect.get("code") or "")
