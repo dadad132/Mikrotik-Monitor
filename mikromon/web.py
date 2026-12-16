@@ -10435,7 +10435,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 telegram_html=_web_telegram.settings_box(
                     auth.get_setting("telegram") if auth else None,
                     self._session()["csrf"],
-                    _web_telegram.source(auth, telegram_cfg)),
+                    _web_telegram.source(auth, telegram_cfg),
+                    _web_telegram.covered_company(auth)),
                 billing_contact=auth.get_billing_contact() if auth else None,
                 runner_status=_billing_status() if billing else None,
                 hub_ip=hub_ip, hub_port=hub_port, router_count=router_count,
@@ -11376,7 +11377,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             if path.endswith("-test"):
                 ok, text = _web_telegram.send_test(auth, telegram_cfg)
             else:
-                ok, text = True, _web_telegram.save_from_form(auth, flat)
+                ok, text = True, _web_telegram.save_from_form(
+                    auth, flat, org_id=(user or {}).get("org_id"))
             return self._redirect("/superadmin?" + ("ok=" if ok else "error=")
                                   + quote(text))
 

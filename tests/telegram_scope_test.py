@@ -1,22 +1,29 @@
-"""Company Telegram chats stay inside the company.
+"""Telegram chats stay inside one company, including the platform list.
 
-A company's chat was receiving every router on the platform, and a
-suspended company kept receiving them. Two ways that happened:
+A company's chat was receiving every router on the platform. Two ways
+that happened, and a third the platform list still did on its own:
 
-  * Super Admin → Platform → Telegram alerts sends one message per batch
-    to every platform chat id. A company that connected the same chat, or
-    whose id was also typed into the platform list, therefore saw every
-    device. Follow-up reminders read every down device from live state and
-    went to those same chats.
+  * Super Admin → Platform → Telegram alerts used to send one message
+    per batch to every platform chat id, for every router. Those chats
+    now cover one company only.
   * Check connection and the manual chat box would save one Telegram chat
     onto a second company without taking it off the first, so both
     companies delivered into it.
 
+The company they cover is the one recorded when a super admin saves the
+platform settings. A super admin is a user with is_superadmin set; signup
+creates their company and stores it on users.org_id. If nothing was
+recorded, and every super admin belongs to the same company, that company
+is used. Several super admins in different companies, a recorded company
+that no longer exists, or no super admin and nothing recorded: the
+platform chats are sent nothing.
+
 A suspended company is billing.status = 'suspended' (the same row the
 Suspend button writes, and the same set the email notifier uses). While
-that is set, the company's chats get no alert and no reminder. Lifting
-the suspension does not replay what was dropped, and the first follow-up
-waits one full interval.
+the covered company is suspended, the platform chats get no alert and no
+reminder, the same as that company's own chats. Lifting the suspension
+does not replay what was dropped, and the first follow-up waits one full
+interval.
 
 Run:  python tests/telegram_scope_test.py
 """
@@ -40,7 +47,9 @@ from mikromon.notify.org_telegram import OrgTelegramNotifier  # noqa: E402
 from mikromon.notify.telegram import TelegramNotifier  # noqa: E402
 from mikromon.web_org_telegram import (check_connection,  # noqa: E402
                                       new_connect_code, save_from_form)
-from mikromon.web_telegram import settings_box as platform_box  # noqa: E402
+from mikromon.web_telegram import (covered_company,  # noqa: E402
+                                  save_from_form as save_platform,
+                                  settings_box as platform_box)
 
 failures = []
 TOKEN = "111:SECRETTOKEN"
@@ -124,6 +133,11 @@ bdb = os.path.join(tmp, "billing.db")
 auth = AuthStore(adb)
 north = auth.signup("north@scope.test", "secret123", "Northwind")
 south = auth.signup("south@scope.test", "secret123", "Southwind")
+check("the first signup is the super admin of the company it created",
+      auth.get_user("north@scope.test")["is_superadmin"]
+      and auth.get_user("north@scope.test")["org_id"] == north
+      and not auth.get_user("south@scope.test")["is_superadmin"]
+      and auth.platform_telegram_org() == north)
 auth.set_setting("telegram", {
     "bot_token": TOKEN, "chat_ids": ["900", "42"], "enabled": True,
     "min_severity": "WARNING", "frequency": 60})
@@ -180,7 +194,8 @@ built = build_notifiers(types.SimpleNamespace(
 plat = next(n for n in built if isinstance(n, TelegramNotifier))
 orgs = next(n for n in built if isinstance(n, OrgTelegramNotifier))
 check("the engine wires billing into the company Telegram channel",
-      orgs._billing_db == bdb and plat.auth_db == adb)
+      orgs._billing_db == bdb and plat.auth_db == adb
+      and plat.devices_db == wdb and plat.billing_db == bdb)
 api = Api()
 clock = [10_000.0]
 plat.opener = orgs.opener = api
@@ -224,9 +239,9 @@ check("South's chat hears only South's router",
       "South down" in blob("77") and "South failover" in blob("77")
       and "Southwind" in blob("77")
       and "North" not in blob("77") and "Ghost" not in blob("77"))
-check("the operator chat, which is not a company's, hears every router",
-      "North down" in blob("900") and "South down" in blob("900")
-      and "Ghost down" in blob("900"))
+check("the platform chat hears only the super admin's company",
+      "North down" in blob("900") and "Northwind" in blob("900")
+      and "South" not in blob("900") and "Ghost" not in blob("900"))
 check("North's chat is on the platform list and still did not get the fleet",
       not any(str(m["chat_id"]) == "42" and "South down" in m["text"]
               for m in api.sent)
@@ -245,13 +260,16 @@ check("North's follow-up names only North's site",
 check("South's follow-up names only South's site",
       len(still("77")) == 1 and "South Site" in still("77")[0]
       and "North" not in still("77")[0] and "Ghost" not in still("77")[0])
-check("the operator follow-up still names every down site",
+check("the platform follow-up names only that company's site",
       len(still("900")) == 1 and "North Site" in still("900")[0]
-      and "South Site" in still("900")[0] and "Ghost Site" in still("900")[0])
+      and "Northwind" in still("900")[0]
+      and "South" not in still("900")[0] and "Ghost" not in still("900")[0])
 
-# Suspend North. Their chat goes quiet, including the copy of that chat on
-# the platform list. The operator chat keeps the outage.
+# Suspend North, the company the platform chats cover. Their company chat
+# goes quiet, and so does the platform chat. South is a different company
+# and was never on the platform chat.
 before_north = blob("42")
+before_plat = blob("900")
 billed.suspend(north)
 check("suspension is the billing status the Suspend button writes",
       north in billed.suspended_orgs() and south not in billed.suspended_orgs())
@@ -271,8 +289,10 @@ check("a suspended company gets no alert, recovery, failover, or reminder",
 check("the other company is not silenced by someone else's suspension",
       "South still up" in blob("77") and len(still("77")) == 2
       and "North Site" not in still("77")[-1])
-check("the operator chat still hears about the suspended company's router",
-      "North hidden" in blob("900") and "North Site" in still("900")[-1])
+check("the platform chat is quiet while its own company is suspended",
+      blob("900") == before_plat and "hidden" not in blob("900")
+      and "South still up" not in blob("900")
+      and len(still("900")) == 1)
 
 # Reactivation does not replay what was dropped, and does not fire a
 # follow-up in that same moment. A new alert goes out immediately.
@@ -290,13 +310,17 @@ fanout([
 check("alerts after reactivation are sent immediately, and only to that company",
       "North after" in blob("42") and "North failover after" in blob("42")
       and "hidden" not in blob("42")
-      and "North after" not in blob("77"))
+      and "North after" not in blob("77")
+      and "North after" in blob("900") and "North failover after" in blob("900")
+      and "hidden" not in blob("900") and "South" not in blob("900"))
 clock[0] += 60
 remind()
 check("follow-ups resume after one full interval, still only for own sites",
       "North Site" in still("42")[-1] and "South" not in still("42")[-1]
       and "hidden" not in blob("42")
-      and len(still("42")) == 2)
+      and len(still("42")) == 2
+      and "North Site" in still("900")[-1] and "South" not in still("900")[-1]
+      and "Ghost" not in still("900")[-1] and len(still("900")) == 2)
 
 # A chat already stored on two companies (a row written before claiming
 # was exclusive) must not receive either company's routers.
@@ -313,7 +337,7 @@ clock[0] += 60
 remind()
 check("a chat connected to two companies receives nothing from either",
       blob("42") == "" and "leaked" not in blob("42")
-      and "North leaked" in blob("900") and "South leaked" in blob("900"))
+      and "North leaked" in blob("900") and "South leaked" not in blob("900"))
 check("the refusal is logged without the bot token",
       any("more than one company" in m for m in grab.msgs)
       and not any(TOKEN in m for m in grab.msgs))
@@ -324,11 +348,138 @@ api.sent.clear()
 fanout([alert("R1", "North restored"), alert("R2", "South restored")])
 check("once the chat belongs to one company again, only that company uses it",
       "North restored" in blob("42") and "South" not in blob("42")
-      and "South restored" in blob("77") and "North" not in blob("77"))
+      and "South restored" in blob("77") and "North" not in blob("77")
+      and "North restored" in blob("900") and "South restored" not in blob("900"))
 
-page = platform_box(auth.get_setting("telegram"), "csrf")
-check("the platform page says a company chat is not the fleet feed",
-      "not sent other companies" in page and TOKEN not in page)
+# South's chat id is also typed into the platform list. The platform copy
+# must not carry North's routers into it, and 900 still does not hear South.
+cfg = auth.get_setting("telegram")
+cfg["chat_ids"] = ["900", "42", "77"]
+auth.set_setting("telegram", cfg)
+api.sent.clear()
+fanout([
+    alert("R1", "North overlap"),
+    alert("R2", "South overlap"),
+    alert("Ghost", "Ghost overlap"),
+])
+check("a company chat also listed on the platform page does not leak",
+      "North overlap" in blob("42") and "South" not in blob("42")
+      and "Ghost" not in blob("42")
+      and "South overlap" in blob("77") and "North" not in blob("77")
+      and "Ghost" not in blob("77")
+      and "North overlap" in blob("900") and "South" not in blob("900")
+      and "Ghost" not in blob("900"))
+cfg["chat_ids"] = ["900", "42"]
+auth.set_setting("telegram", cfg)
+
+# Saving the platform settings records the super admin's company. That
+# recorded company wins, including while it is suspended.
+said = save_platform(auth, {
+    "bot_token": TOKEN, "chat_ids": "900, 42", "min_severity": "WARNING",
+    "enabled": "1"}, org_id=north)
+check("saving platform settings records the super admin's company",
+      "saved" in said.lower()
+      and auth.get_setting("telegram")["org_id"] == north
+      and auth.platform_telegram_org() == north
+      and covered_company(auth) == "Northwind")
+page = platform_box(auth.get_setting("telegram"), "csrf",
+                    company=covered_company(auth))
+check("the platform page names that company and not every router",
+      "Northwind" in page and "belong to" in page
+      and "another company" in page and "every router" not in page
+      and "see every" not in page and TOKEN not in page)
+billed.suspend(north)
+api.sent.clear()
+fanout([
+    alert("R1", "North recorded-hidden"),
+    alert("R2", "South while recorded"),
+])
+clock[0] += 60
+remind()
+check("a recorded company that is suspended gets nothing on the platform chat",
+      blob("900") == "" and "recorded-hidden" not in blob("900")
+      and "South while recorded" not in blob("900")
+      and "recorded-hidden" not in blob("42")
+      and "South while recorded" in blob("77"))
+billed.unsuspend(north)
+
+# Two super admins, in different companies, and the row names no company.
+auth.set_superadmin("south@scope.test", True)
+saved = auth.get_setting("telegram")
+saved.pop("org_id", None)
+auth.set_setting("telegram", saved)
+check("several super admins and no recorded company is not one owner",
+      auth.platform_telegram_org() is None and covered_company(auth) == "")
+api.sent.clear()
+fanout([
+    alert("R1", "North ambiguous"),
+    alert("R2", "South ambiguous"),
+    alert("Ghost", "Ghost ambiguous"),
+])
+clock[0] += 60
+remind()
+check("when the owning company cannot be determined, the platform chat is silent",
+      blob("900") == "" and "ambiguous" not in blob("900"))
+check("company chats still receive only their own routers",
+      "North ambiguous" in blob("42") and "South" not in blob("42")
+      and "South ambiguous" in blob("77") and "North" not in blob("77")
+      and "Ghost" not in blob("42") and "Ghost" not in blob("77"))
+
+# A recorded company that does not exist is not a guess at another one.
+saved = auth.get_setting("telegram")
+saved["org_id"] = 999999
+auth.set_setting("telegram", saved)
+check("a recorded company that does not exist is not a guess",
+      auth.platform_telegram_org() is None)
+api.sent.clear()
+fanout([alert("R1", "North gone-owner"), alert("R2", "South gone-owner")])
+check("the platform chat stays empty when the recorded company is gone",
+      blob("900") == "" and "gone-owner" not in blob("900")
+      and "North gone-owner" in blob("42") and "South gone-owner" not in blob("42"))
+
+# The recorded company wins even when more than one super admin exists.
+saved = auth.get_setting("telegram")
+saved["org_id"] = north
+auth.set_setting("telegram", saved)
+check("the recorded company wins over several super admins",
+      auth.platform_telegram_org() == north)
+api.sent.clear()
+fanout([
+    alert("R1", "North chosen"),
+    alert("R2", "South chosen"),
+    alert("Ghost", "Ghost chosen"),
+])
+remind()
+clock[0] += 60
+remind()
+check("the recorded company is the only one the platform chat hears",
+      "North chosen" in blob("900") and "South" not in blob("900")
+      and "Ghost" not in blob("900")
+      and "North Site" in still("900")[-1]
+      and "South" not in still("900")[-1]
+      and "Ghost" not in still("900")[-1])
+
+# No super admin and nothing recorded.
+auth.set_superadmin("north@scope.test", False)
+auth.set_superadmin("south@scope.test", False)
+saved = auth.get_setting("telegram")
+saved.pop("org_id", None)
+auth.set_setting("telegram", saved)
+check("no super admin and no recorded company sends nothing",
+      auth.platform_telegram_org() is None)
+api.sent.clear()
+fanout([alert("R1", "North orphan"), alert("Ghost", "Ghost orphan")])
+clock[0] += 60
+remind()
+check("the platform chat is silent when nobody owns it",
+      blob("900") == "" and "orphan" not in blob("900")
+      and "North orphan" in blob("42"))
+blank = platform_box({}, "csrf", company=covered_company(auth))
+check("the page says nothing is sent when the company is unknown",
+      covered_company(auth) == ""
+      and "not sent any router" in blank
+      and "every router" not in blank
+      and TOKEN not in blank)
 
 billed.close()
 ds.close()

@@ -44,6 +44,7 @@ with open(P["state"], "w") as fh:
     fh.write("{}")
 auth = AuthStore(P["auth"])
 auth.signup("boss@platform.test", "secret123", "Platform")
+boss_org = auth.get_user("boss@platform.test")["org_id"]
 
 srv = ThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(
     P["metrics"], P["state"], auth, web.SessionManager(), secure_cookies=False,
@@ -80,6 +81,9 @@ try:
     check("Platform page has the Telegram box and test button",
           "Telegram alerts" in page and 'action="/superadmin/telegram"' in page
           and 'action="/superadmin/telegram-test"' in page)
+    check("the page names the super admin's company, not every router",
+          "cover <b>Platform</b>" in page and "belong to Platform" in page
+          and "another company" in page and "see every router" not in page)
 
     _, page = req("/superadmin/telegram-test", {"csrf": csrf})
     check("test before setup says it is not set up", "not set up" in page)
@@ -90,7 +94,8 @@ try:
     s = auth.get_setting("telegram")
     check("settings saved with parsed chat ids and severity",
           s == {"bot_token": "111:SECRETTOKEN", "chat_ids": ["42", "43"],
-                "min_severity": "CRITICAL", "enabled": True, "frequency": 0})
+                "min_severity": "CRITICAL", "enabled": True, "frequency": 0,
+                "org_id": boss_org})
     raw = auth.db.execute("SELECT value FROM platform_settings "
                           "WHERE key='telegram'").fetchone()[0]
     check("token is sealed in the database", "SECRETTOKEN" not in raw)

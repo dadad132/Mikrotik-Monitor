@@ -393,7 +393,7 @@ check("the failure is logged without the bot token",
 
 # platform channel is unchanged: its own chat still receives the alert
 plat = Api()
-TelegramNotifier(auth_db=adb, opener=plat).send([down])
+TelegramNotifier(auth_db=adb, devices_db=wdb, opener=plat).send([down])
 OrgTelegramNotifier(adb, wdb, opener=plat).send([down])
 check("platform alerts still go to the platform chat",
       [m["chat_id"] for m in plat.sent] == ["900", "42"])

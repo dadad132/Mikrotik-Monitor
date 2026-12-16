@@ -121,6 +121,17 @@ AI_DEFAULTS = {
 _UNSET = object()
 
 
+def _org_id_value(value):
+    """A company id, or None. True is not company 1."""
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
 def _next_report_due(schedule: str, from_ts: float | None = None) -> float | None:
     """Return the unix timestamp when the next scheduled report should fire."""
     secs = REPORT_INTERVALS.get(schedule)
@@ -827,6 +838,45 @@ class AuthStore:
             "SELECT 1 FROM users WHERE org_id = ? AND is_superadmin = 1 "
             "LIMIT 1", (int(org_id),)).fetchone()
         return row is not None
+
+    def platform_telegram_org(self, settings=None) -> int | None:
+        """The company the Platform Telegram chats cover, or None.
+
+        A super admin is a user with ``is_superadmin`` set. Signup creates
+        that user's company and stores it on ``users.org_id``, so the
+        company they were created on is the company they belong to.
+        ``set_superadmin`` can grant the flag to accounts in different
+        companies, and the platform Telegram row is one setting for the
+        whole install, so "the" super admin's company is not always unique.
+
+        The company recorded when a super admin saves those settings wins.
+        If the row has no company (saved before this was recorded, or
+        written straight into the database), use the super admin's company
+        only when every super admin belongs to that same company. A
+        recorded company that no longer exists, several super admins in
+        different companies with nothing recorded, or no super admin and
+        nothing recorded: None. Callers send nothing rather than every
+        router.
+        """
+        if settings is None:
+            settings = self.get_setting("telegram")
+        if isinstance(settings, dict) and "org_id" in settings and (
+                settings.get("org_id") not in (None, "")):
+            org_id = _org_id_value(settings.get("org_id"))
+            if org_id is None or self.org(org_id) is None:
+                return None
+            return org_id
+        ids = []
+        for (raw,) in self.db.execute(
+                "SELECT DISTINCT org_id FROM users WHERE is_superadmin = 1"
+        ).fetchall():
+            org_id = _org_id_value(raw)
+            if org_id is None or org_id in ids or self.org(org_id) is None:
+                continue
+            ids.append(org_id)
+        if len(ids) == 1:
+            return ids[0]
+        return None
 
     def count_users(self) -> int:
         return self.db.execute("SELECT COUNT(*) FROM users").fetchone()[0]

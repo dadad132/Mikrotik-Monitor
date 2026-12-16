@@ -132,8 +132,9 @@ class OrgTelegramNotifier(Notifier):
             by_org: dict[int, list] = {}
             for a in targets:
                 # No row in the device store means no company. Do not hand
-                # that router to every company; the platform channel may
-                # still tell the operator.
+                # that router to every company. The platform chats do not
+                # get it either: they cover one company, and a router with
+                # no company is not that company's.
                 org_id = ds.org_of(a.device)
                 if org_id is None:
                     continue
