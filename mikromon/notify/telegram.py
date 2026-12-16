@@ -209,13 +209,18 @@ def effective_telegram(auth, fallback) -> dict | None:
         token = str(d.get("bot_token") or "").strip()
         ids = _ids(d.get("chat_ids"))
         if token and ids:
-            return {
+            out = {
                 "bot_token": token,
                 "chat_ids": ids,
                 "min_severity": Severity.parse(d.get("min_severity") or "WARNING", Severity.WARNING),
                 "api_base": "https://api.telegram.org",
                 "frequency": frequency_seconds(d.get("frequency")),
             }
+            # Absent means "not recorded yet" (fall back to the super
+            # admin's company). Present but unusable means "do not guess".
+            if "org_id" in d:
+                out["org_id"] = d.get("org_id")
+            return out
         return None
     if fallback is not None and fallback.bot_token and fallback.chat_ids:
         return {
@@ -441,14 +446,17 @@ class TelegramNotifier(Notifier):
     reminders_wait_for_grace = True
 
     def __init__(self, fallback=None, auth_db=None, settings=None, opener=None,
-                 now_fn=None):
+                 now_fn=None, devices_db=None, billing_db=None):
         self.fallback = fallback
         self.auth_db = auth_db
+        self.devices_db = devices_db
+        self.billing_db = billing_db
         self._fixed = settings
         self.opener = opener
         self.now_fn = now_fn
         self._followups = FollowUpClock()
         self._lock = threading.Lock()
+        self._owner_noted = False
 
     def _now(self) -> float:
         return self.now_fn() if self.now_fn else time.time()
@@ -476,13 +484,13 @@ class TelegramNotifier(Notifier):
                 return effective_telegram(None, self.fallback)
         return effective_telegram(None, self.fallback)
 
-    def _company_chat_ids(self) -> set:
-        """Chat ids any company has saved, or an empty set if we cannot tell.
+    def _company_chat_ids(self):
+        """Chat ids any company has saved.
 
-        A failure here leaves the set empty, so the platform channel keeps
-        its current recipients rather than going silent because auth.db
-        would not open. The steady state is what stops a company chat
-        seeing the whole fleet.
+        None when the index cannot be read. An empty set means no company
+        has saved a chat. None is not the same thing: a chat on this list
+        might also be a company's, and sending anyway could put one
+        company's routers into another company's chat.
         """
         if not self.auth_db:
             return set()
@@ -496,24 +504,144 @@ class TelegramNotifier(Notifier):
         except Exception as exc:  # noqa: BLE001
             log.warning("telegram company chats unreadable: %s",
                         type(exc).__name__)
-            return set()
+            return None
 
-    def _platform_chats(self, chat_ids) -> list:
+    def _platform_chats(self, chat_ids):
         """Platform recipients that are not a company's chat.
 
         Super Admin → Platform → Telegram alerts may list the same chat a
-        company connected under Account → Company details. That chat must
-        not receive every router on the platform. OrgTelegramNotifier sends
-        it only that company's own routers, and nothing at all while that
-        company is suspended. A chat listed only here is the operator's
-        channel and still hears about every device, including a suspended
-        company's, so cutting a customer off does not hide the outage from
-        the person running the platform.
+        company connected under Account → Company details. That chat is
+        delivered by OrgTelegramNotifier, for that company only. It is not
+        also a destination here, so this list cannot put another company's
+        routers into it. None when the company-chat index cannot be read:
+        skip this pass rather than guess.
         """
         claimed = self._company_chat_ids()
+        if claimed is None:
+            return None
         if not claimed:
             return list(chat_ids or [])
         return [c for c in (chat_ids or []) if str(c).strip() not in claimed]
+
+    def _note_no_owner(self) -> None:
+        if self._owner_noted:
+            return
+        self._owner_noted = True
+        log.warning("platform telegram has no single company to cover; "
+                    "not sending")
+
+    def _owning_company(self, settings):
+        """(org id, name, suspended) for the platform chats.
+
+        (None, "", False) when the company cannot be determined. A failure
+        to open the account database is that same result: send nothing.
+        """
+        try:
+            from ..auth import AuthStore
+            auth = AuthStore(self.auth_db)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("telegram company unavailable: %s", type(exc).__name__)
+            return None, "", False
+        try:
+            org_id = auth.platform_telegram_org(settings)
+            if org_id is None:
+                return None, "", False
+            org = auth.org(org_id) or {}
+            return org_id, org.get("name") or "", self._org_suspended(org_id)
+        finally:
+            auth.close()
+
+    def _org_suspended(self, org_id: int) -> bool:
+        """Same rule as a company chat: billing.status = 'suspended'."""
+        if not self.billing_db:
+            return False
+        try:
+            from ..billing import BillingStore
+            store = BillingStore(self.billing_db)
+            try:
+                return int(org_id) in store.suspended_orgs()
+            finally:
+                store.db.close()
+        except Exception:  # noqa: BLE001
+            log.exception("could not read suspended orgs; alerting anyway")
+            return False
+
+    def _delivery_scope(self, settings):
+        """Who this platform send is for.
+
+        No auth database: this notifier was given an explicit settings
+        dict and there are no companies to tell apart (the follow-up
+        clock tests, or a single-tenant config.yaml). It delivers what
+        it is given.
+
+        With an auth database this is the platform list. It covers one
+        company. ``None`` means send nothing and forget the follow-up
+        clock (the company cannot be determined, or it is suspended).
+        ``{"hold": True}`` means send nothing this pass but leave the
+        clock (the company-chat index could not be read). ``{"skip":
+        True}`` means there is no platform chat left after company chats
+        are removed.
+        """
+        if not self.auth_db:
+            return {"scoped": False,
+                    "chats": list(settings.get("chat_ids") or [])}
+        org_id, org_name, suspended = self._owning_company(settings)
+        if org_id is None:
+            self._note_no_owner()
+            return None
+        if suspended:
+            return None
+        chats = self._platform_chats(settings.get("chat_ids"))
+        if chats is None:
+            return {"hold": True}
+        if not chats:
+            return {"skip": True}
+        return {"scoped": True, "org_id": org_id, "org_name": org_name,
+                "chats": chats}
+
+    def _with_devices(self, devices_store, fn):
+        if devices_store is not None:
+            return fn(devices_store)
+        if not self.devices_db:
+            return fn(None)
+        from ..devices_store import DevicesStore
+        ds = DevicesStore(self.devices_db)
+        try:
+            return fn(ds)
+        finally:
+            ds.close()
+
+    def _alerts_for_org(self, alerts, org_id) -> list:
+        """Alerts whose router belongs to this company. None otherwise.
+
+        A router with no row, or a row for another company, is dropped.
+        If the device store cannot be read, nothing is kept.
+        """
+        def pick(ds):
+            if ds is None:
+                return []
+            want = int(org_id)
+            return [a for a in alerts if ds.org_of(a.device) == want]
+
+        try:
+            return self._with_devices(None, pick)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("telegram device company unreadable: %s",
+                        type(exc).__name__)
+            return []
+
+    def _names_for_org(self, org_id, devices_store) -> list:
+        def pick(ds):
+            if ds is None:
+                return []
+            return ds.names_for_org(int(org_id))
+
+        try:
+            return self._with_devices(devices_store, pick)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("telegram device company unreadable: %s",
+                        type(exc).__name__)
+            return []
 
     def _deliver(self, s, text, raise_first) -> bool:
         """Deliver message to all chat IDs. True when at least one accepted it."""
@@ -553,12 +681,24 @@ class TelegramNotifier(Notifier):
         kept = [a for a in alerts if a.severity >= s["min_severity"]]
         if not kept:
             return
-        dest = self._platform_chats(s.get("chat_ids"))
-        if not dest:
+        scope = self._delivery_scope(s)
+        if scope is None:
+            with self._lock:
+                self._followups.clear()
             return
+        if scope.get("hold") or scope.get("skip"):
+            return
+        if scope.get("scoped"):
+            kept = self._alerts_for_org(kept, scope["org_id"])
+            if not kept:
+                return
+            from .org_telegram import format_org_message
+            text = format_org_message(scope.get("org_name") or "", kept)
+        else:
+            text = format_message(kept)
         delivered = dict(s)
-        delivered["chat_ids"] = dest
-        self._deliver(delivered, format_message(kept), False)
+        delivered["chat_ids"] = scope["chats"]
+        self._deliver(delivered, text, False)
 
     def check_outage_reminders(self, state, _devices_store=None) -> None:
         """Remind while a device stays unreachable.
@@ -585,27 +725,35 @@ class TelegramNotifier(Notifier):
             with self._lock:
                 self._followups.clear()
             return
-        dest = self._platform_chats(s.get("chat_ids"))
-        if not dest:
-            # No operator chat. Company chats are reminded by
+        scope = self._delivery_scope(s)
+        if scope is None or scope.get("skip"):
+            # No company to cover, that company is suspended, or no
+            # platform chat is left. Company chats are reminded by
             # OrgTelegramNotifier, on that company's own clock. Clearing
-            # here means adding an operator chat later does not dump a
-            # reminder in that same moment.
+            # here means a later save, or lifting a suspension, does not
+            # dump a reminder in that same moment.
             with self._lock:
                 self._followups.clear()
             return
+        if scope.get("hold"):
+            return
         s = dict(s)
-        s["chat_ids"] = dest
+        s["chat_ids"] = scope["chats"]
         from .org_email import offline_devices
         data = _state_data(state)
         now = self._now()
-        names = list((data.get("devices") or {}).keys())
+        if scope.get("scoped"):
+            names = self._names_for_org(scope["org_id"], _devices_store)
+            heading = scope.get("org_name") or ""
+        else:
+            names = list((data.get("devices") or {}).keys())
+            heading = ""
         offline = offline_devices(names, data, now)
         with self._lock:
             due = self._followups.due(offline, interval, now)
         if not due:
             return
-        if self._deliver(s, render_followup(due, interval), False):
+        if self._deliver(s, render_followup(due, interval, heading), False):
             with self._lock:
                 self._followups.mark_sent([d["name"] for d in due], now)
             log.info("telegram follow-up: %d site(s) still down", len(due))

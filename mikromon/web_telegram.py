@@ -95,7 +95,54 @@ def frequency_controls(current, csrf: str, action: str) -> str:
         f'</div></form>')
 
 
-def settings_box(tg, csrf, source="") -> str:
+def _owner_org(value):
+    """A company id to store, or None. True is not company 1."""
+    if isinstance(value, bool) or value is None or value == "":
+        return None
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def covered_company(auth) -> str:
+    """Name of the company the platform Telegram chats cover, or "".
+
+    Empty when that company cannot be determined. The page then says
+    nothing is sent, which is also what the notifier does.
+    """
+    if auth is None:
+        return ""
+    try:
+        org_id = auth.platform_telegram_org()
+    except Exception:  # noqa: BLE001
+        return ""
+    if org_id is None:
+        return ""
+    org = auth.org(org_id) or {}
+    return str(org.get("name") or "")
+
+
+def _coverage_copy(company: str) -> str:
+    """What the platform page says these chats are told about."""
+    if company:
+        who = esc(company)
+        return (
+            f"These chats cover <b>{who}</b> only. They are told about "
+            f"routers that belong to {who}, and about no one else. "
+            f"Routers from another company, and routers with no company, "
+            f"are not sent here. If {who} is suspended, nothing is sent. "
+            f"A chat id that a company saved under Account is used for "
+            f"that company only, even when the same id is also listed here.")
+    return (
+        "These chats are not sent any router alerts until the company "
+        "they cover is known. Save these settings while signed in as the "
+        "super admin of that company. If that company cannot be "
+        "determined, nothing is sent.")
+
+
+def settings_box(tg, csrf, source="", company="") -> str:
     t = tg if isinstance(tg, dict) else {}
     cur = str(t.get("min_severity") or "WARNING").upper()
     opts = "".join(
@@ -117,10 +164,7 @@ def settings_box(tg, csrf, source="") -> str:
         '<p class="muted">Send router-down and failover alerts to Telegram. '
         'Create a bot with @BotFather, send it one message, then enter its '
         'token and your chat id. Leave empty to use the telegram: block in '
-        'config.yaml. A chat id that a company has saved under Account is '
-        'not sent other companies\' routers, even when that same id is '
-        'listed here. Add a separate chat if this one should see every '
-        'router.</p>' + src +
+        'config.yaml. ' + _coverage_copy(company) + '</p>' + src +
         frequency_controls(t.get("frequency"), csrf, "/superadmin/telegram") +
         '<form method="POST" action="/superadmin/telegram">'
         f'<input type="hidden" name="csrf" value="{c}">'
@@ -143,27 +187,42 @@ def settings_box(tg, csrf, source="") -> str:
         '</form>' + clear + '</div></div>')
 
 
-def save_from_form(auth, flat) -> str:
+def save_from_form(auth, flat, org_id=None) -> str:
+    """Save the platform Telegram settings.
+
+    ``org_id`` is the company of the super admin who saved them. That
+    company is who the chats cover. A later save by a super admin of
+    another company records that company instead. A caller that does not
+    pass one leaves a company already stored on the row in place.
+    """
     if flat.get("clear") == "1":
         auth.set_setting("telegram", {})
         return "Telegram settings cleared."
     old = auth.get_setting("telegram")
     old = old if isinstance(old, dict) else {}
+    owner = _owner_org(org_id)
+    if owner is None:
+        owner = _owner_org(old.get("org_id"))
     if flat.get("set_frequency") == "1":
         seconds, err = followup_from_form(flat)
         if err:
             return err
         old["frequency"] = seconds
+        if owner is not None:
+            old["org_id"] = owner
         auth.set_setting("telegram", old)
         return followup_saved_text(seconds)
     token = (flat.get("bot_token") or "").strip() or old.get("bot_token", "")
     sev = (flat.get("min_severity") or "WARNING").upper()
-    auth.set_setting("telegram", {
+    saved = {
         "bot_token": token,
         "chat_ids": _ids(flat.get("chat_ids")),
         "min_severity": sev if sev in SEVERITIES else "WARNING",
         "enabled": flat.get("enabled") == "1",
-        "frequency": frequency_seconds(old.get("frequency"))})
+        "frequency": frequency_seconds(old.get("frequency"))}
+    if owner is not None:
+        saved["org_id"] = owner
+    auth.set_setting("telegram", saved)
     return "Telegram settings saved."
 
 

@@ -30,12 +30,16 @@ def build_notifiers(config):
             alert_log_db=getattr(config, "alert_log_db", None),
             billing_db=(getattr(config, "billing", None) or {}).get("db")))
     # Telegram: Platform admin settings (auth.db) win over config.yaml; a
-    # no-op while neither is set. Chat ids a company has saved are not a
-    # fleet-wide destination — those chats are served per company below.
+    # no-op while neither is set. Those chat ids cover one company — the
+    # one recorded when a super admin saved the settings, else that super
+    # admin's own company — and company chats are served per company below.
+    # The platform bot token is still what the company chats use.
     if getattr(config, "telegram", None) or getattr(config, "auth_db", None):
         notifiers.append(TelegramNotifier(
             getattr(config, "telegram", None),
-            auth_db=getattr(config, "auth_db", None)))
+            auth_db=getattr(config, "auth_db", None),
+            devices_db=getattr(config, "devices_db", None),
+            billing_db=(getattr(config, "billing", None) or {}).get("db")))
     # Per-org Telegram: each company that connected a chat gets its own
     # copy of the alerts email already routes to that company. Needs the
     # device store to know which org a router belongs to; a no-op until an

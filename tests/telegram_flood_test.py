@@ -32,6 +32,7 @@ from mikromon.alert_log import AlertLog  # noqa: E402
 from mikromon.auth import AuthStore  # noqa: E402
 from mikromon.checks.security import SecurityCheck  # noqa: E402
 from mikromon.config import DEFAULT_THRESHOLDS, AppConfig  # noqa: E402
+from mikromon.devices_store import DevicesStore  # noqa: E402
 from mikromon.engine import Engine  # noqa: E402
 from mikromon.metrics import MetricsStore  # noqa: E402
 from mikromon.notify.org_email import OrgEmailNotifier  # noqa: E402
@@ -695,10 +696,14 @@ auth.set_setting("telegram", {
     "bot_token": "111:TOKEN", "chat_ids": ["42"], "enabled": True,
     "min_severity": "WARNING", "frequency": 300})
 legacy_api = Api()
-legacy_note = TelegramNotifier(auth_db=auth.path, opener=legacy_api, now_fn=now)
+legacy_db = os.path.join(tmp, "legacy-devices.db")
+legacy_ds = DevicesStore(legacy_db)
+legacy_ds.upsert({"name": "Old", "host": "10.1.1.1"}, {}, org_id=org)
+legacy_note = TelegramNotifier(
+    auth_db=auth.path, devices_db=legacy_db, opener=legacy_api, now_fn=now)
 st = MemState().down("Old", clock[0], "Old Site")
 legacy_note.send([wan("Old", "Device UNREACHABLE")])
-legacy_note.check_outage_reminders(st, None)
+legacy_note.check_outage_reminders(st, legacy_ds)
 clock[0] += 299
 legacy_note.check_outage_reminders(st, None)
 check("a stored 5 minute follow-up does not delay the initial alert",
@@ -710,7 +715,6 @@ check("that stored 5 minute value still reminds after 5 minutes",
       and "every 5 minutes" in texts(legacy_api)[-1])
 
 # Per-company interval, independent of the platform choice.
-from mikromon.devices_store import DevicesStore  # noqa: E402
 wdb2 = os.path.join(tmp, "org-devices.db")
 ds = DevicesStore(wdb2)
 org_b = auth.signup("b@freq.test", "secret123", "OtherCo")
