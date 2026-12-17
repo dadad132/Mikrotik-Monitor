@@ -3771,7 +3771,7 @@ def _sample_order(plan, now=None) -> dict:
 
 def _renewal_email(org_name, plan, amount, currency, period_end, due_days,
                    link, ref, replaces: str = "",
-                   attached: bool = False) -> tuple:
+                   attached: bool = False, price_line: str = "") -> tuple:
     """(subject, body) for a renewal invoice. Builds it; does not send it.
 
     Separated so the preview in Platform admin shows the message that will
@@ -3782,6 +3782,9 @@ def _renewal_email(org_name, plan, amount, currency, period_end, due_days,
 
     when = time.strftime("%d %B %Y", time.localtime(period_end))
     total = money(amount, currency)
+    cap = int(plan.get("devices") or 0)
+    cap_words = f"up to {cap} devices" if cap else "unlimited devices"
+    line = price_line or f"  {total} for the month"
     text = (
         f"Hello,\n\n"
         + (f"This invoice replaces the one sent earlier for {replaces}: "
@@ -3789,8 +3792,8 @@ def _renewal_email(org_name, plan, amount, currency, period_end, due_days,
            f"billed at its price. The earlier invoice is withdrawn; please "
            f"pay this one instead.\n\n" if replaces else "")
         + f"Your EasyMikroTik packet for {org_name} renews on {when}.\n\n"
-        f"  Router monitoring, up to {plan['devices']} devices\n"
-        f"  {total} for the month\n"
+        f"  Router monitoring, {cap_words}\n"
+        f"{line}\n"
         f"  Payable within {due_days} days\n\n"
         f"{_how_to_pay(link, ref)}\n\n"
         + (_ATTACHED if attached else "")
@@ -3959,6 +3962,20 @@ def _company_currency(billing, org_id) -> str:
     return ""
 
 
+def _plan_of_order(billing, order):
+    """The plan an invoice should describe.
+
+    A quoted order is not on the price ladder, so the device count lives
+    on the company's agreed price. None for a ladder packet: the invoice
+    then looks the plan up by name, as it always has.
+    """
+    from .billing import QUOTED_PLAN, plan_for
+    if (billing is not None and order
+            and str(order.get("plan") or "") == QUOTED_PLAN):
+        return plan_for(billing.get(int(order.get("org_id") or 0)) or {})
+    return None
+
+
 def _invoice_pdf(auth, billing, order, link: str = "", to=None):
     """(bytes, filename) of the invoice -- or receipt, once paid -- as the
     PDF an email carries; None when it cannot be drawn.
@@ -3977,7 +3994,8 @@ def _invoice_pdf(auth, billing, order, link: str = "", to=None):
         d = _invoice_data(org, order,
                           auth.get_billing_contact() if auth else None,
                           pay_link=link, due_days=_DEFAULT_DUE_DAYS,
-                          local=_company_currency(billing, org_id))
+                          local=_company_currency(billing, org_id),
+                          plan=_plan_of_order(billing, order))
         return invoice_pdf.render(d), invoice_pdf.filename(d)
     except Exception:  # noqa: BLE001
         log.exception("could not draw the PDF for order %s", order.get("id"))
@@ -4004,7 +4022,8 @@ def _payslip_pdf(auth, billing, order, to=None):
         d = _invoice_data(org, order,
                           auth.get_billing_contact() if auth else None,
                           pay_link="", due_days=_DEFAULT_DUE_DAYS,
-                          local=_company_currency(billing, org_id))
+                          local=_company_currency(billing, org_id),
+                          plan=_plan_of_order(billing, order))
         paid_until = ((billing.get(org_id) or {}).get("current_period_end")
                       if billing else None)
         return (payslip_pdf.render(d,
@@ -4180,7 +4199,8 @@ _CLAIM_REFUSED = {
 
 def _email_renewal(auth, smtp_cfg, org_id, order_id, plan, amount, currency,
                    period_end, due_days, link, kind="renewal",
-                   days=0, replaces: str = "", billing=None) -> list:
+                   days=0, replaces: str = "", billing=None,
+                   price_line: str = "") -> list:
     """The renewal invoice, as an email somebody can act on.
 
     Sent to the owner. The pay link is the point of the message, so it is
@@ -4224,7 +4244,8 @@ def _email_renewal(auth, smtp_cfg, org_id, order_id, plan, amount, currency,
     else:
         subject, text = _renewal_email(name, plan, amount, currency,
                                        period_end, due_days, link, ref,
-                                       replaces=replaces, attached=bool(pdf))
+                                       replaces=replaces, attached=bool(pdf),
+                                       price_line=price_line)
 
     msg = EmailMessage()
     msg["Subject"] = subject
@@ -11679,12 +11700,15 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 f"will not be asked again before then."))
 
         def _post_quoted_plan(self, user):
-            """Record what a quoted company agreed to pay each month.
+            """Record what a quoted company agreed to pay, and invoice it.
 
-            Above the last packet there is no ladder price, and the only way
-            the panel used to switch such a company on left them with no
-            price at all -- active, uncapped, and skipped by the renewal run
-            every month for ever. This is where the agreed figure goes.
+            Above the last packet there is no ladder price. Saving the
+            agreed figure used to switch the company on and then wait for
+            the daily renewal run, which only invoices in the week before
+            the 28th — so the invoice never went out when the quote was
+            set, and the paid-up date was pulled back to the next 28th,
+            the pro-rata stub. An existing customer is invoiced the full
+            agreed month. Only a company that has never paid is pro rata.
             """
             if not (user and user.get("is_superadmin")):
                 return self._send(403, "forbidden")
@@ -11705,18 +11729,51 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             if not org_id:
                 return self._redirect("/superadmin?error=" + quote(
                     "No company was named."))
+            from .billing import (BILLING_CURRENCY, BILLING_DAY, money,
+                                  plan_for)
+            from .billing_runner import _DEFAULT_DUE_DAYS, pay_link
+            from .notify.org_email import effective_smtp
             try:
-                billing.set_quoted_plan(org_id, devices, price)
+                spec = billing.quote_invoice_spec(org_id, price)
+                billing.set_quoted_plan(org_id, devices, price,
+                                        period_end=spec["period_end"])
+                order_id = billing.raise_quote_invoice(org_id, spec)
             except ValueError as exc:
                 return self._redirect("/superadmin?error=" + quote(str(exc)))
             log.info("quoted plan set for org %s: %s devices at %.2f/month "
-                     "by %s", org_id, devices or "unlimited", price,
-                     user.get("email", "?"))
-            from .billing import money
+                     "by %s; invoice %s for %.2f", org_id,
+                     devices or "unlimited", price, user.get("email", "?"),
+                     order_id, spec["amount"])
+            plan = plan_for(billing.get(org_id) or {}) or {
+                "label": "Agreed plan", "devices": devices, "price": price}
+            price_line = ""
+            if spec["prorata"]:
+                days = int(spec["days"])
+                price_line = (
+                    f"  {money(spec['amount'])} pro rata for {days} "
+                    f"day{'' if days == 1 else 's'} to the {BILLING_DAY}th, "
+                    f"then {money(spec['full'])} a month")
+            sent = []
+            try:
+                link = pay_link(auth, order_id, _public_base(auth))
+                sent = _email_renewal(
+                    auth, effective_smtp(auth, smtp_cfg), org_id, order_id,
+                    plan, spec["amount"], BILLING_CURRENCY,
+                    spec["period_end"], _DEFAULT_DUE_DAYS, link,
+                    billing=billing, price_line=price_line)
+            except Exception:  # noqa: BLE001 - the invoice exists either way
+                log.exception("quoted plan: could not email org %s", org_id)
+            what = (f"{money(spec['amount'])} pro rata for {spec['days']} "
+                    f"day{'' if spec['days'] == 1 else 's'}"
+                    if spec["prorata"] else
+                    f"{money(spec['amount'])} for the full month")
+            mailed = (f" Invoice emailed to {', '.join(sent)}."
+                      if sent else
+                      " The invoice is raised; it could not be emailed "
+                      "(no mail server, or the company has no owner address).")
             return self._redirect("/superadmin?ok=" + quote(
                 f"That company is on {devices or 'unlimited'} devices at "
-                f"{money(price)} a month, and will be invoiced for it like "
-                f"any other packet."))
+                f"{money(price)} a month. Invoice for {what}.{mailed}"))
 
         def _post_pay_base(self, user):
             """Set the address invoices link to, by hand.
@@ -17552,7 +17609,7 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             # rate of our own choosing would make the relationship between
             # the advertised dollar price and the charge something we
             # asserted rather than something a customer can check.
-            from .billing import first_payment_quote, zar_amount
+            from .billing import first_payment_quote, prorata_applies, zar_amount
             from .fxrate import RateUnavailable, describe
             from .web_terms import TERMS_VERSION
             # Accepted with every payment, and recorded on the order. The
@@ -17561,16 +17618,17 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._redirect("/billing?error=" + quote(
                     "Please tick the box to accept the Terms & Conditions, "
                     "then pay."))
-            # Everyone renews on the 28th. A company with no paid period
-            # running pays only for the days from today to the next 28th;
-            # one renewing pays the full month.
+            # Everyone renews on the 28th. Pro rata — the days from today
+            # to the next 28th — is only for a company signing up for the
+            # first time. An existing customer pays the full month, including
+            # one whose last period has already ended.
             org_id = user["org_id"]
             _row = billing.get(org_id) or {}
-            if float(_row.get("current_period_end") or 0.0) > time.time():
-                usd, kind = float(plan["price_usd"]), "renewal"
-            else:
+            if prorata_applies(_row):
                 usd = first_payment_quote(plan["price_usd"])["amount"]
                 kind = "first"
+            else:
+                usd, kind = float(plan["price_usd"]), "renewal"
             try:
                 _fx = zar_amount(usd)
             except RateUnavailable as exc:
@@ -17935,7 +17993,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 local=self._local_currency(user),
                 pdf_href=f"/billing/invoice.pdf?id={int(order['id'])}",
                 payslip_href=(f"/billing/payslip.pdf?id={int(order['id'])}"
-                              if order.get("paid") else "")),
+                              if order.get("paid") else ""),
+                plan=_plan_of_order(billing, order)),
                 "text/html; charset=utf-8")
 
         def _local_currency(self, user) -> str:
@@ -17971,7 +18030,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 {"name": auth.org_name(user["org_id"]) or "",
                  "email": user.get("email", "")}, order,
                 auth.get_billing_contact(), self._pay_order_link(order),
-                _DEFAULT_DUE_DAYS, local=self._local_currency(user))
+                _DEFAULT_DUE_DAYS, local=self._local_currency(user),
+                plan=_plan_of_order(billing, order))
             return self._send(
                 200, invoice_pdf.render(d), "application/pdf",
                 headers={"Content-Disposition":
@@ -18006,7 +18066,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                      "email": user.get("email", "")}, order,
                     auth.get_billing_contact(), pay_link="",
                     due_days=_DEFAULT_DUE_DAYS,
-                    local=self._local_currency(user))
+                    local=self._local_currency(user),
+                    plan=_plan_of_order(billing, order))
                 paid_until = (billing.get(org_id) or {}).get(
                     "current_period_end")
                 pdf = payslip_pdf.render(

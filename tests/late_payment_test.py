@@ -15,7 +15,8 @@ The rule now:
     again (a suspended company could not open anything but /billing)
   * once the month it was for is over, the invoice lapses -- nothing is owed
     for a month never given, it is not raised again, its link stops working
-    -- and coming back is charged pro rata from that day, like a first payment
+    -- and coming back is the full monthly price. Pro rata is only for a
+    company paying for the first time
 
 Run:  ./.venv/Scripts/python.exe tests/late_payment_test.py
 """
@@ -272,20 +273,24 @@ try:
     bs.lapse_stale_renewals(NOW)
     st_, page, _ = req("/billing")
     check("nothing is owed for a month never given: the page offers to start "
-          "again, pro rata from today", "Outstanding:" not in page
+          "again at the full monthly price", "Outstanding:" not in page
           and "<select" in page
-          and "days from today to the next 28th" in page)
+          and "full monthly price" in page
+          and "days from today to the next 28th" not in page)
     st_, pay, _ = req(f"/pay?t={token}")
     check("...and the old invoice's link no longer takes money for it",
           "no longer payable" in pay and "Pay by card" not in pay)
     n = len(started)
     req("/billing/checkout", {"csrf": csrf, "plan": PLAN, "agree": "1"},
         follow=False)
-    first = [o for o in bs.orders_for_org(org) if o.get("kind") == "first"]
-    check("coming back is charged like a first payment: the days to the next "
-          "28th", len(started) == n + 1 and len(first) == 1
-          and first[0]["amount_cents"] <= round(B.plan_by_name(PLAN)["price"]
-                                                * 18 * 100))
+    back = [o for o in bs.orders_for_org(org)
+            if o.get("id") != owed and o.get("status") not in B.WITHDRAWN]
+    full_cents = int(round(round(B.plan_by_name(PLAN)["price"] * 18, 2) * 100))
+    check("coming back is the full monthly price, not a pro rata stub",
+          len(started) == n + 1 and len(back) == 1
+          and back[0]["kind"] == "renewal"
+          and back[0]["amount_cents"] == full_cents
+          and started[-1][0] == full_cents)
 finally:
     srv.shutdown()
     yoco_mod.create_checkout, B.zar_amount = orig
