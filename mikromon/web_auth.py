@@ -19,7 +19,7 @@ from .billing import (payment_reference, PLANS, GRACE_DAYS,
                       CURRENCY_SYMBOL,
                       TRIAL_DEVICES, _TRIAL_DAYS, TIER_STEP,
                       MAX_TIER_DEVICES, QUOTE_ABOVE_DEVICES, needs_quote,
-                      money, plan_by_name)
+                      money, plan_by_name, prorata_applies)
 from .util import human_bytes
 from .web_shared import (
     _BRAND, _PAGE_CSS, esc, confirm_attr, _flash, _header, _page, _who,
@@ -1045,8 +1045,11 @@ def _owed_box(order, reference: str = "", grace_end=None) -> str:
     pro rata price beside it instead, and the invoice stayed open to be paid
     a second time."""
     plan = plan_by_name(order.get("plan", ""))
-    what = (f'{plan["devices"]} devices' if plan
-            else order.get("plan") or "your packet")
+    if str(order.get("plan") or "") == "quoted":
+        what = "your agreed plan"
+    else:
+        what = (f'{plan["devices"]} devices' if plan
+                else order.get("plan") or "your packet")
     due = (time.strftime("%d %B %Y", time.localtime(float(order["due"])))
            if order.get("due") else "")
     when = (f' Pay it by <b>{esc(time.strftime("%d %B %Y", time.localtime(float(grace_end))))}'
@@ -1195,7 +1198,10 @@ def _pay_page(order, error: str, *, paid: bool = False,
             + ("Upgrade for the rest of this month: the difference between "
                "your packets. Your renewal date does not change."
                if order.get("kind") == "upgrade" else
-               "Router monitoring, billed monthly.")
+               "Pro rata for the days until the next 28th. After that, "
+               "the packet renews at the full monthly price."
+               if order.get("kind") == "first" else
+               "Router monitoring, the full monthly price.")
             + '</p>'
             f'<form method="POST" action="/pay">'
             f'<input type="hidden" name="t" value="{esc(token)}">'
@@ -1281,7 +1287,7 @@ def _invoice_money(order: dict, settled: bool, local: str = "",
 
 def _invoice_data(org: dict, order: dict, contact: dict | None,
                   pay_link: str = "", due_days: int = 7,
-                  local: str = "") -> dict:
+                  local: str = "", plan=None) -> dict:
     """Everything an invoice says, as plain values -- one source for both the
     page (_invoice_fields) and the PDF that is emailed (invoice_pdf), so the
     two cannot come to say different things.
@@ -1292,8 +1298,14 @@ def _invoice_data(org: dict, order: dict, contact: dict | None,
     `local` is the currency the reader's region uses ("ZAR" for South
     Africa); see _invoice_money for what the figures are shown in.
     """
-    plan = plan_by_name(order.get("plan", ""))
-    devices = plan["devices"] if plan else "?"
+    plan = plan or plan_by_name(order.get("plan", ""))
+    if plan is None:
+        devices, cap = "?", "up to ? devices"
+    elif plan.get("quoted") and not int(plan.get("devices") or 0):
+        devices, cap = "unlimited", "unlimited devices"
+    else:
+        devices = plan["devices"]
+        cap = f"up to {devices} devices"
     months = max(1, int(order.get("months") or 1))
     settled = bool(order.get("paid"))
     shown = _invoice_money(order, settled, local, bool(pay_link))
@@ -1360,8 +1372,9 @@ def _invoice_data(org: dict, order: dict, contact: dict | None,
         "company": org.get("name", ""),
         "client_bits": client_bits,
         "devices": devices,
+        "cap": cap,
         "months": months,
-        "item": f"Router monitoring — up to {devices} devices",
+        "item": f"Router monitoring — {cap}",
         "item_detail": (f"Continuous polling, alerting, remote access and "
                         f"configuration push across up to {devices} "
                         f"RouterBOARD devices.{covers}"),
@@ -1379,7 +1392,7 @@ def _invoice_data(org: dict, order: dict, contact: dict | None,
 
 def _invoice_fields(org: dict, order: dict, contact: dict | None,
                     pay_link: str = "", due_days: int = 7,
-                    local: str = "") -> dict:
+                    local: str = "", plan=None) -> dict:
     """Every value the invoice design places, for one order -- the page's
     markup around _invoice_data.
 
@@ -1390,7 +1403,8 @@ def _invoice_fields(org: dict, order: dict, contact: dict | None,
     """
     from .brand import lockup_svg
 
-    d = _invoice_data(org, order, contact, pay_link, due_days, local)
+    d = _invoice_data(org, order, contact, pay_link, due_days, local,
+                      plan=plan)
     settled, devices, months = d["settled"], d["devices"], d["months"]
     total, cur, fx_note = d["total"], d["currency"], d["fx_note"]
     sym, unit = d["sym"], d["unit"]
@@ -1408,8 +1422,8 @@ def _invoice_fields(org: dict, order: dict, contact: dict | None,
     # bought for several months at once shows the months as the quantity.
     items = (
         f'<tr><td class="n">1</td>'
-        f'<td class="item">Router monitoring &mdash; up to {devices} '
-        f'devices<small>{esc(d["item_detail"])}</small></td>'
+        f'<td class="item">Router monitoring &mdash; {esc(d["cap"])}'
+        f'<small>{esc(d["item_detail"])}</small></td>'
         f'<td class="n">{months}</td>'
         f'<td class="n">{unit:,.2f}</td>'
         f'<td class="n">{total:,.2f}</td></tr>')
@@ -1529,7 +1543,8 @@ def _invoice_pay_block(pay_link: str, ref: str) -> str:
 def _render_invoice(user, org: dict, order: dict, contact: dict | None,
                     brand: str = "", pay_link: str = "",
                     due_days: int = 7, local: str = "",
-                    pdf_href: str = "", payslip_href: str = "") -> str:
+                    pdf_href: str = "", payslip_href: str = "",
+                    plan=None) -> str:
     """The invoice, as a document.
 
     One code path: the built-in design and an uploaded one are both
@@ -1549,7 +1564,7 @@ def _render_invoice(user, org: dict, order: dict, contact: dict | None,
 
     html = _tpl.render(_tpl.load(),
                        _invoice_fields(org, order, contact, pay_link,
-                                       due_days, local=local))
+                                       due_days, local=local, plan=plan))
     return _invoice_actions(html, pdf_href, payslip_href)
 
 
@@ -1631,9 +1646,13 @@ def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
     if status in ("active", "trialing"):
         limit_label = (f"{device_limit} device{'s' if device_limit != 1 else ''}"
                        if device_limit else "unlimited devices")
+        agreed = ""
+        if int((bill or {}).get("custom_cents") or 0) > 0:
+            agreed = (f" &middot; {money(int(bill['custom_cents']) / 100)}"
+                      f"/month")
         status_html = (f'<p style="margin:0"><span style="color:var(--success-text);font-weight:700">'
                        f'Active</span> &middot; {esc(plan_name or "Subscribed")}'
-                       f' &middot; {limit_label}</p>')
+                       f' &middot; {limit_label}{agreed}</p>')
     elif status == "trial":
         te_fmt = (time.strftime("%d %b %Y", time.localtime(trial_end))
                   if trial_end else "soon")
@@ -1742,11 +1761,11 @@ def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
             card_rate_ok = True
         except Exception:  # noqa: BLE001 - no rate: say so, charge nothing
             card_rate_ok = False
-    # With no paid period running, a payment covers only the days to the
-    # next 28th and is priced for them -- the same sum the checkout charges.
+    # Pro rata is only a first signup. An existing customer — including one
+    # whose paid period has already ended — is shown the full monthly price,
+    # the same figure the checkout charges.
     from .billing import BILLING_DAY, first_payment_quote
-    first_time = not (float((bill or {}).get("current_period_end") or 0.0)
-                      > time.time())
+    first_time = prorata_applies(bill)
     plan_rows = ""
     for p in PLANS:
         is_current = (status in ("active", "trialing")
@@ -1837,8 +1856,13 @@ def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
                   f'{TIER_STEP}s up to {MAX_TIER_DEVICES} devices, and the '
                   f'price per device drops as the packet grows. All prices '
                   f'in USD, billed monthly. Every account renews on the '
-                  f'{BILLING_DAY}th, so a first payment covers only the days '
-                  f'until then. {pay_line}</p>'
+                  f'{BILLING_DAY}th. '
+                  + (f'Your first payment covers only the days until then, '
+                     f'then each payment is a full month. '
+                     if first_time else
+                     f'You pay the full monthly price. Pro rata applies only '
+                     f'when a company signs up for the first time. ')
+                  + f'{pay_line}</p>'
                   f'{ladder_open}'
                   f'<table><thead><tr>'
                   f'<th>Packet</th><th>Devices</th><th>Monthly</th>'
@@ -1878,7 +1902,8 @@ def _locked_pay_block(user, csrf: str, yoco_on: bool, bill,
     outstanding_renewal): what comes back on is paid with THAT invoice, in
     full, and the invoice can be opened from here -- the copy somebody asks
     for again when the email is lost. With none (the month it was for is
-    over) they start again, pro rata from today.
+    over) they start again at the full monthly price. Pro rata is only
+    for a company paying for the first time.
     """
     from .billing import PLANS, payment_reference, plan_by_name
 
@@ -1949,10 +1974,14 @@ def _locked_pay_block(user, csrf: str, yoco_on: bool, bill,
             f'<button class="btn" type="submit" style="width:100%">'
             f'Pay now and switch everything back on</button>'
             f'<p class="muted" style="font-size:12px;margin:10px 0 0;'
-            f'text-align:center">You pay for the days from today to the '
-            f'next 28th, like a first payment. Paid by card on Yoco; your '
-            f'account comes back on by itself the moment the payment '
-            f'clears.</p>'
+            f'text-align:center">'
+            + ('You pay for the days from today to the next 28th. '
+               'That pro rata price is only for a first signup. '
+               if prorata_applies(b) else
+               'You pay the full monthly price. An existing account is '
+               'not charged pro rata. ')
+            + f'Paid by card on Yoco; your account comes back on by itself '
+            f'the moment the payment clears.</p>'
             f'</form>')
     # No card payment on this server. This page exists to tell a locked-out
     # customer how to get back on, so it has to answer that -- the reference
@@ -1965,7 +1994,10 @@ def _locked_pay_block(user, csrf: str, yoco_on: bool, bill,
         f'<div style="margin-top:18px;text-align:left;padding:14px;'
         f'border-radius:8px;background:rgba(148,163,184,0.12)">'
         f'<p style="margin:0 0 8px"><b>To switch everything back on</b>, '
-        f'ask us for an invoice from today to the next 28th, and quote '
+        f'ask us for an invoice '
+        + ('from today to the next 28th' if prorata_applies(b)
+           else 'for the full month')
+        + f', and quote '
         f'this reference on the payment so it can be matched to your '
         f'account:</p>'
         f'<code style="display:inline-block;font-size:17px;padding:8px 12px;'
@@ -2376,6 +2408,9 @@ def _quoted_plan_form(org_id, bill, csrf) -> str:
     elif cents:
         warn = (f'<div class="muted" style="font-size:11px;margin-bottom:4px">'
                 f'Agreed: ${cents / 100:,.2f}/month</div>')
+    warn += ('<div class="muted" style="font-size:11px;margin-bottom:4px">'
+             'Saving emails the invoice. An existing customer is charged '
+             'the full month; only a first signup is pro rata.</div>')
     return (f'{warn}'
             f'<form method="POST" action="/superadmin/quoted-plan" '
             f'style="display:flex;gap:4px;flex-wrap:wrap;align-items:center">'
@@ -4072,8 +4107,8 @@ def _render_guide(user, tab_intro: dict | None = None) -> str:
         'went out, in full, whichever way it is paid; the Billing tab and '
         'the suspended page show it, with the invoice to view or print. '
         'Still suspended when the month it was for ends, that invoice is '
-        'withdrawn, and coming back is charged from the day you pay to the '
-        'next 28th, like a first payment.</p>'
+        'withdrawn, and coming back is the full monthly price. Pro rata '
+        'applies only when a company signs up for the first time.</p>'
         '<p>Every completed card payment gets an invoice, listed under '
         '<b>Payments</b> on the Billing tab and emailed to the alert '
         'recipients. It is generated from what you were actually charged, '

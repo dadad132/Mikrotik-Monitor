@@ -186,7 +186,12 @@ def first_billing_date(after: float | None = None) -> float:
 
 
 def first_payment_quote(price: float, now: float | None = None) -> dict:
-    """What a first payment costs: the days from now to the first 28th.
+    """What a FIRST signup costs: the days from now to the first 28th.
+
+    Only for a company that has never been a paying customer
+    (prorata_applies). An existing customer pays the full monthly price;
+    calling this for one is the bug that billed old accounts for a stub
+    of the month.
 
     Counted in whole days, rounded up -- paying at ten in the morning on the
     15th buys the 15th as well -- and priced against the length of the
@@ -203,6 +208,76 @@ def first_payment_quote(price: float, now: float | None = None) -> dict:
     amount = full if days >= total else round(full * days / total, 2)
     return {"amount": amount, "period_end": end, "days": int(days),
             "days_in_period": total, "full": full}
+
+
+def prorata_applies(row: dict | None) -> bool:
+    """Whether this payment is priced for the days left until the 28th.
+
+    Only a company signing up for the first time: no paid-up date, and no
+    packet already assigned. A past paid-up date still counts — it means
+    they have been a customer. Coming back after a lapse, changing packet,
+    and a custom quote for an existing company are all the full monthly
+    price.
+    """
+    if not row:
+        return True
+    if row.get("current_period_end"):
+        return False
+    status = str(row.get("status") or "")
+    plan = str(row.get("plan") or "")
+    if plan and status in ("active", "trialing", "grace", "suspended",
+                           "canceled"):
+        return False
+    if row.get("custom_cents"):
+        return False
+    return True
+
+
+def full_billing_period_end(now: float | None = None) -> float:
+    """The next 28th that is a whole billing month away.
+
+    The coming 28th is a whole month away only when today is the 28th
+    (first_billing_date then returns the following one). On any other day
+    it is a stub, and a full-price charge — what an existing customer pays —
+    buys the 28th after that, not the stub and not a fraction of the price.
+    """
+    now = now if now is not None else time.time()
+    nxt = first_billing_date(now)
+    period_len = days_in_period(nxt) * 86400
+    if (nxt - now) >= period_len - 7200:
+        return nxt
+    return add_billing_months(nxt, 1)
+
+
+def quote_charge(price: float, row: dict | None,
+                 now: float | None = None) -> dict:
+    """What setting a custom quote invoices, and the period it belongs to.
+
+    A company that has never had a paid period is billed pro rata to the
+    first 28th, like any other first signup. Every existing customer is
+    billed the agreed monthly price in full. Nothing here reduces that
+    price for the days left in the month.
+
+    ``grant_period`` is whether that period is not already on the account
+    and should be written when the quote is saved. An account already paid
+    up keeps its date; the invoice is the next renewal, at the new price.
+    """
+    now = now if now is not None else time.time()
+    full = round(float(price), 2)
+    if prorata_applies(row):
+        q = first_payment_quote(full, now)
+        return {"amount": q["amount"], "period_end": q["period_end"],
+                "kind": "first", "days": int(q["days"]), "full": full,
+                "prorata": q["amount"] < full - 0.001,
+                "grant_period": True}
+    current = float((row or {}).get("current_period_end") or 0.0)
+    if current > now:
+        return {"amount": full, "period_end": current, "kind": "renewal",
+                "days": 0, "full": full, "prorata": False,
+                "grant_period": False}
+    return {"amount": full, "period_end": full_billing_period_end(now),
+            "kind": "quote", "days": 0, "full": full, "prorata": False,
+            "grant_period": True}
 
 
 def renewal_month_over(order: dict, now: float | None = None) -> bool:
@@ -322,6 +397,13 @@ UPGRADE_HOLD_DAYS = 3
 # or replaced by one at a new price. Paid ones are closed too, differently.
 WITHDRAWN = ("cancelled", "lapsed", "replaced")
 _CLOSED = "('paid', 'cancelled', 'lapsed', 'replaced')"
+# A renewal, a first signup and a custom quote each buy a billing period.
+# An upgrade does not: it is only the difference for the days left, and
+# counting one near the 28th would stop the real renewal from being raised.
+_PERIOD_KIND_SQL = (
+    "COALESCE(NULLIF(kind, ''), 'renewal') "
+    "IN ('renewal', 'first', 'quote')"
+)
 
 
 def upgrade_lapses_at(order: dict) -> float:
@@ -1083,7 +1165,7 @@ class BillingStore:
         rows = self.db.execute(
             f"SELECT {', '.join(self._ORDER_COLS)} FROM orders "
             f"WHERE org_id = ? AND status NOT IN {_CLOSED} "
-            f"AND COALESCE(NULLIF(kind, ''), 'renewal') = 'renewal' "
+            f"AND {_PERIOD_KIND_SQL} "
             f"AND due IS NOT NULL AND ABS(due - ?) < 86400",
             (int(org_id), float(period_end))).fetchall()
         return [dict(zip(self._ORDER_COLS, r)) for r in rows]
@@ -1282,7 +1364,7 @@ class BillingStore:
         # it would stop the real one from ever being raised.
         sql = (f"SELECT 1 FROM orders WHERE org_id = ? "
                f"AND status NOT IN {_CLOSED} "
-               "AND COALESCE(NULLIF(kind, ''), 'renewal') = 'renewal' "
+               f"AND {_PERIOD_KIND_SQL} "
                "AND due IS NOT NULL AND ABS(due - ?) < 86400")
         args: list = [int(org_id), float(period_end or 0.0)]
         if provider:
@@ -1374,24 +1456,28 @@ class BillingStore:
         A renewal paid while the current period is still running adds whole
         months to the end of it, so renewing early throws nothing away.
 
-        Otherwise -- a new account, a trial, a renewal paid after its period
-        ended -- the period starts now and ends on the FIRST billing date,
-        the next 28th, exactly as set_plan does for a packet switched on by
-        hand. This used to add a month to now instead, and add_billing_months
-        always lands on the 28th of the NEXT month: paying on 5 October
-        skipped 28 October and ran to 28 November, a free month on every
-        first payment (and on every late one).
+        A first signup pays pro rata and is covered to the next 28th. An
+        existing customer pays the full monthly price. Paid while a period
+        is still running, that buys the following month. Paid after the
+        billed month is over, it buys a whole billing month, not the stub
+        of days left until the 28th. A renewal paid late for a month that
+        is still the current one runs to that month's 28th, in full.
 
         A "first" order was priced pro rata from the moment it was placed, so
         it covers exactly those days even if the card settles after midnight.
+        A quote invoice whose period was granted when the quote was saved
+        does not grant that period a second time when it is paid.
         """
+        org_id = int(order["org_id"])
+        row = self.get(org_id) or {}
         plan = plan_by_name(order.get("plan", ""))
+        if plan is None and str(order.get("plan") or "") == QUOTED_PLAN:
+            plan = plan_for(row)
         if plan is None:
             log.error("paid order %s names an unknown plan %r",
                       order.get("id"), order.get("plan"))
             return
-        org_id = int(order["org_id"])
-        row = self.get(org_id) or {}
+
         # An upgrade is not a renewal: the customer paid the difference for
         # days they had already bought, so the packet changes and the
         # renewal date stays exactly where it was. Extending it as well
@@ -1419,13 +1505,37 @@ class BillingStore:
                         "difference is owed", org_id, order.get("id"),
                         row.get("plan"))
             return []
-        if current > now:
+        kind = str(order.get("kind") or "")
+        if current > now and kind not in ("first", "quote"):
             end = add_billing_months(current, months)
-        else:
+        elif current > now and kind in ("first", "quote"):
+            # Granted when the quote was saved. Paying the invoice for
+            # that period must not add another month on top of it.
+            end = current
+        elif kind == "quote":
+            due = float(order.get("due") or 0.0)
+            if due > now:
+                end = due
+            elif due and add_billing_months(due, months) > now:
+                end = add_billing_months(due, months)
+            else:
+                end = full_billing_period_end(now)
+                if months > 1:
+                    end = add_billing_months(end, months - 1)
+        elif kind == "first" or prorata_applies(row):
             start = now
-            if str(order.get("kind") or "") == "first" and order.get("created"):
+            if kind == "first" and order.get("created"):
                 start = float(order["created"])
             end = first_billing_date(start)
+            if months > 1:
+                end = add_billing_months(end, months - 1)
+        elif current > 0 and add_billing_months(current, 1) > now:
+            # Late, but the month the invoice was for has not ended.
+            end = add_billing_months(current, months)
+        else:
+            # Existing customer, nothing left of a billed month. The full
+            # price buys a full billing month.
+            end = full_billing_period_end(now)
             if months > 1:
                 end = add_billing_months(end, months - 1)
         self._upsert(org_id, status="active", plan=plan["name"],
@@ -1579,8 +1689,8 @@ class BillingStore:
         in the email, the Billing tab, the page a suspended company sees, or
         a bank transfer. Days spent suspended are not taken off it; the
         terms say so. Once the month it was for is over the invoice lapses
-        (lapse_stale_renewals), and a company coming back after that starts
-        again from the day it pays, like a first payment.
+        (lapse_stale_renewals). Coming back after that is the full monthly
+        price: pro rata is only for a company paying for the first time.
         """
         now = now if now is not None else time.time()
         row = self.get(org_id) or {}
@@ -1596,15 +1706,16 @@ class BillingStore:
         """Withdraw every unpaid renewal invoice whose month is over.
 
         A company still suspended when the next 28th comes round does not
-        owe a month it was never given; it starts again from the day it
-        pays. Leaving the old invoice open would keep it payable -- for a
-        month already gone -- and keep it in the list of money owed.
+        owe a month it was never given. It starts again at the full monthly
+        price — pro rata is only for a first signup. Leaving the old invoice
+        open would keep it payable -- for a month already gone -- and keep
+        it in the list of money owed.
         Returns the orders withdrawn just now."""
         now = now if now is not None else time.time()
         rows = self.db.execute(
             f"SELECT {', '.join(self._ORDER_COLS)} FROM orders "
             f"WHERE status NOT IN {_CLOSED} "
-            "AND COALESCE(NULLIF(kind, ''), 'renewal') = 'renewal' "
+            f"AND {_PERIOD_KIND_SQL} "
             "AND due IS NOT NULL AND due <= ?", (now,)).fetchall()
         gone = []
         for r in rows:
@@ -1687,13 +1798,21 @@ class BillingStore:
 
     def set_quoted_plan(self, org_id: int, devices: int, price_usd: float,
                         label: str = "", months: int = 1,
-                        period_end: float | None = None) -> None:
-        """Switch a quoted company on, at the price that was agreed.
+                        period_end: float | None = None) -> dict:
+        """Record the agreed price and the period it covers. Returns the
+        charge (quote_charge) the caller invoices.
 
         `devices` is the cap they bought; 0 means uncapped. The price is
-        what the renewal run will invoice every month, exactly as it does a
-        tier price -- which is the whole difference between a quote that
-        bills and one that quietly does not.
+        what every invoice for this company uses. This does not itself send
+        that invoice — the panel does, the moment the quote is saved.
+        Leaving it to the daily renewal run is what made setting a quote
+        send nothing: that run only invoices in the week before the 28th.
+
+        With no period passed, an existing customer keeps a future paid-up
+        date, or is given a whole billing month if they are not currently
+        paid up. Only a company that has never paid is given the stub to
+        the next 28th. Passing `period_end` still wins, so a date set on
+        purpose is not rewritten.
         """
         cents = int(round(float(price_usd) * 100))
         if cents <= 0:
@@ -1701,17 +1820,97 @@ class BillingStore:
                 "A quoted plan needs the agreed monthly price. Switching a "
                 "company on without one is how the largest accounts end up "
                 "never invoiced.")
+        before = self.get(org_id) or {}
+        spec = quote_charge(float(price_usd), before)
         end = period_end
         if end is None:
-            end = first_billing_date()
-            if months > 1:
+            end = spec["period_end"]
+            if months > 1 and spec["grant_period"]:
                 end = add_billing_months(end, months - 1)
+                spec = dict(spec, period_end=end)
+        else:
+            spec = dict(spec, period_end=float(end))
         self._upsert(org_id, status="active", plan=QUOTED_PLAN,
                      device_limit=int(devices or 0), custom_cents=cents,
                      custom_label=(label or "").strip() or None,
-                     grace_period_end=None, current_period_end=end)
+                     grace_period_end=None, current_period_end=float(end))
         log.info("org %s switched on at an agreed %s/month for %s devices",
                  org_id, money(cents / 100), devices or "unlimited")
+        return spec
+
+    def quote_invoice_spec(self, org_id: int, price: float,
+                           now: float | None = None) -> dict:
+        """What this save should invoice.
+
+        The first save is quote_charge: pro rata only for a first signup,
+        the full month for everyone else. Saving again while that invoice
+        is still open updates the same charge. It must not re-read the
+        period the first save just granted and decide the company is now
+        an existing customer due a second, full-price month.
+        """
+        row = self.get(org_id) or {}
+        rows = self.db.execute(
+            f"SELECT {', '.join(self._ORDER_COLS)} FROM orders "
+            f"WHERE org_id = ? AND status NOT IN {_CLOSED} "
+            f"AND {_PERIOD_KIND_SQL}",
+            (int(org_id),)).fetchall()
+        grants = []
+        for r in rows:
+            old = dict(zip(self._ORDER_COLS, r))
+            if (str(old.get("kind") or "") in ("first", "quote")
+                    and old.get("due")):
+                grants.append(old)
+        if grants:
+            old = max(grants, key=lambda o: float(o.get("created") or 0))
+            full = round(float(price), 2)
+            if str(old.get("kind") or "") == "first":
+                q = first_payment_quote(
+                    full, float(old.get("created") or time.time()))
+                return {"amount": q["amount"], "period_end": float(old["due"]),
+                        "kind": "first", "days": int(q["days"]), "full": full,
+                        "prorata": q["amount"] < full - 0.001,
+                        "grant_period": True}
+            return {"amount": full, "period_end": float(old["due"]),
+                    "kind": "quote", "days": 0, "full": full,
+                    "prorata": False, "grant_period": True}
+        return quote_charge(float(price), row, now)
+
+    def raise_quote_invoice(self, org_id: int, spec: dict) -> int:
+        """Open the invoice for a quote that was just saved. Returns its id.
+
+        An identical open invoice is reused, so saving the same quote twice
+        does not bill the company twice. Any other unpaid renewal, first
+        payment or quote invoice is withdrawn: the agreed price replaces it.
+        Upgrades are left alone — they are a different charge.
+        """
+        cents = int(round(float(spec["amount"]) * 100))
+        if cents <= 0:
+            raise ValueError("A quote invoice needs an amount.")
+        due = float(spec["period_end"])
+        kind = str(spec.get("kind") or "quote")
+        rows = self.db.execute(
+            f"SELECT {', '.join(self._ORDER_COLS)} FROM orders "
+            f"WHERE org_id = ? AND status NOT IN {_CLOSED} "
+            f"AND {_PERIOD_KIND_SQL}",
+            (int(org_id),)).fetchall()
+        opens = [dict(zip(self._ORDER_COLS, r)) for r in rows]
+        match = None
+        for old in opens:
+            if (str(old.get("plan") or "") == QUOTED_PLAN
+                    and int(old.get("amount_cents") or 0) == cents
+                    and str(old.get("kind") or "") == kind
+                    and abs(float(old.get("due") or 0.0) - due) < 86400):
+                match = old
+                break
+        for old in opens:
+            if match and int(old["id"]) == int(match["id"]):
+                continue
+            self.withdraw_order(int(old["id"]), "replaced")
+        if match:
+            return int(match["id"])
+        return self.create_order(
+            int(org_id), QUOTED_PLAN, cents, months=1,
+            currency=BILLING_CURRENCY, provider="yoco", due=due, kind=kind)
 
     def clear_quoted_price(self, org_id: int) -> None:
         """Forget an agreed price, e.g. when moving a company onto a tier."""

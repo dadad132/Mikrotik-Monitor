@@ -15,7 +15,7 @@ from __future__ import annotations
 from .web_shared import (_BRAND, _THEME_INIT_JS, _THEME_TOGGLE_JS, _THEME_VARS,
                          _theme_toggle_btn, esc)
 
-TERMS_VERSION = "2026-10-16"
+TERMS_VERSION = "2026-12-17"
 
 
 def terms_checkbox(note: str = "") -> str:
@@ -81,10 +81,12 @@ def _sections(provider: str, email: str) -> list:
           "after we have given you at least 30 days' notice."]),
         ("6. Billing",
          [f"Every account renews on the {BILLING_DAY}th of each month.",
-          f"Your first payment covers only the days from the day you pay to "
-          f"the next {BILLING_DAY}th, and is charged pro rata for those days. "
-          f"After that each payment covers one month, from one "
-          f"{BILLING_DAY}th to the next.",
+          f"Your first payment, when your company signs up, covers only the "
+          f"days from the day you pay to the next {BILLING_DAY}th, and is "
+          f"charged pro rata for those days. After that, and for any company "
+          f"that has already been a customer, each payment is the full "
+          f"monthly price, from one {BILLING_DAY}th to the next. There is no "
+          f"pro rata for an existing account.",
           f"We send each renewal invoice before the {BILLING_DAY}th, payable "
           f"within {_DEFAULT_DUE_DAYS} days.",
           "Moving to a bigger packet in the middle of a month is charged for "
@@ -104,8 +106,9 @@ def _sections(provider: str, email: str) -> list:
           f"spent suspended; the days you were suspended are not refunded "
           f"or carried over. If the account is still suspended when that "
           f"month ends, its invoice is withdrawn and nothing is owed for it. "
-          f"Coming back after that is charged like a first payment: from "
-          f"the day you pay to the next {BILLING_DAY}th.",
+          f"Coming back after that is charged the full monthly price, the same "
+          f"as any other month. Pro rata applies only to a company's first "
+          f"payment, when it signs up.",
           "Your settings and data are kept while the account is suspended. "
           "An account that stays suspended for a long time may be closed and "
           "its data deleted after we have warned you."]),

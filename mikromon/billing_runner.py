@@ -175,9 +175,10 @@ def raise_due_invoices(billing, auth, now: float | None = None,
         period_end = float(row.get("current_period_end") or 0.0)
         # A company still suspended a whole month after its paid-up date is
         # not invoiced for that month: it was never given it. It starts
-        # again, pro rata from the day it pays, when it comes back -- and
-        # without this the invoice withdrawn as stale would be raised again
-        # the next morning.
+        # again at the full monthly price when it comes back -- pro rata is
+        # only for a company paying for the first time -- and without this
+        # the invoice withdrawn as stale would be raised again the next
+        # morning.
         if period_end and add_billing_months(period_end, 1) <= now:
             continue
         # plan_for, not plan_by_name: a quoted company is not on a tier, and
