@@ -206,7 +206,7 @@ booked = web_auth._change_packet_box(
              "from": time.time() + 10 * DAY})
 check("once booked, the page says what will happen and when, instead of "
       "offering the choice again",
-      "Packet change booked" in booked and BIG["label"] in booked)
+      "Plan change booked" in booked and BIG["label"] in booked)
 check("...and offers to call it off", "Cancel this change" in booked)
 
 print()

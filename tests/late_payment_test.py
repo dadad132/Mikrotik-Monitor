@@ -151,7 +151,7 @@ _o = {"id": 7, "plan": PLAN, "amount_cents": PRICE_CENTS, "currency": "USD",
 box = web_auth._orders_box([_o])
 check("an unpaid renewal invoice in the payments list says it is waiting, "
       "with the invoice to open -- it read 'Not completed', with nothing to "
-      "click", "Waiting for payment" in box
+      "click", "Due" in box
       and "/billing/invoice?id=7" in box and "Not completed" not in box)
 box = web_auth._orders_box([dict(_o, status="lapsed")])
 check("...and once lapsed, says why", "the month it was for ended unpaid"
@@ -253,7 +253,7 @@ try:
     check("the overdue invoice is at the top, with a way to pay it and to "
           "open it", "overdue" in page and "Pay now</a>" in page
           and f"/billing/invoice?id={owed}" in page
-          and page.index("overdue") < page.index("Choose a packet"))
+          and page.index("overdue") < page.index('id="plans"'))
     check("...and the packet buttons wait until it is paid -- they offered a "
           "pro rata price for the same month",
           'type="submit" name="plan"' not in page

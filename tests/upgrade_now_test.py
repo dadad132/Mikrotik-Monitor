@@ -122,8 +122,8 @@ try:
     check("...and the Billing page offers to pay it there and then, at "
           "the top as well as in the payments list",
           "waiting for payment" in page and "Pay now</a>" in page
-          and page.index("Pay now</a>") < page.index("Change your packet")
-          and "Waiting for payment" in page
+          and page.index("Pay now</a>") < page.index("Change your plan")
+          and "Due" in page
           and 'href="https://easymikrotik.test/pay?t=' in page
           and "upgrade for the rest of the month" in page)
 

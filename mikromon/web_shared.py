@@ -432,6 +432,30 @@ _PAGE_CSS += """
 /* A wide table scrolls inside its box. Without this the whole page slid
    sideways on a phone, taking the buttons at the end of each row with it. */
 @media(max-width:820px){.box{overflow-x:auto}}
+/* Client billing: a short summary, then plan cards, then invoices. */
+.bill-sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));
+  gap:12px;margin:0 0 16px}
+.bill-sum .tile{cursor:default}
+.bill-sum .tile .num{font-size:20px;line-height:1.2}
+.bill-hero{display:flex;align-items:center;justify-content:space-between;
+  gap:12px;flex-wrap:wrap}
+.bill-hero p{margin:0;flex:1;min-width:220px}
+.bill-cta{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.bill-plans{display:grid;grid-template-columns:repeat(auto-fill,minmax(210px,1fr));
+  gap:12px}
+.bill-plan{background:var(--surface-2);border:1px solid var(--border);
+  border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:8px;
+  min-width:0;align-items:flex-start}
+.bill-plan.current{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.bill-plan.fits{border-color:var(--accent)}
+.bill-plan .nm{font-weight:700;font-size:15px}
+.bill-plan .price{font-size:22px;font-weight:700;line-height:1.1}
+.bill-plan .price span{font-size:12px;font-weight:600;color:var(--text-faint)}
+.bill-plan .act{margin-top:auto}
+.bill-how{margin:16px 0}
+.bill-how summary{cursor:pointer;font-weight:600}
+.bill-how ul{margin:8px 0 0 18px;padding:0}
+.bill-how li{margin:6px 0;font-size:13px;color:var(--text-muted);line-height:1.45}
 """
 
 # ---------------------------------------------------------------------------
