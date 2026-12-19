@@ -514,11 +514,132 @@ def _plan_upgrade_box(csrf: str, bill, device_count: int = 0,
         f'</div>')
 
 
+def _fmt_api_when(ts) -> str:
+    if not ts:
+        return "—"
+    try:
+        return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return "—"
+
+
+def _api_keys_box(user, csrf: str, keys: list, base_url: str = "") -> str:
+    """Company API keys: create, list, revoke, and short usage docs."""
+    if not AuthStore.is_owner(user):
+        return ""
+    base = (base_url or "").rstrip("/") or "https://your-server"
+    rows = []
+    for k in keys or []:
+        rows.append(
+            f'<tr><td>{esc(k.get("label") or "")}</td>'
+            f'<td><code>{esc(k.get("prefix") or "")}…</code></td>'
+            f'<td>{esc(_fmt_api_when(k.get("created")))}</td>'
+            f'<td>{esc(_fmt_api_when(k.get("last_used")))}</td>'
+            f'<td><form method="POST" action="/account" class="inline" '
+            f'onsubmit="{confirm_attr("Revoke this API key? External programs using it will stop working.")}">'
+            f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+            f'<input type="hidden" name="action" value="api_key_revoke">'
+            f'<input type="hidden" name="key_id" value="{esc(str(k.get("id")))}">'
+            f'<button class="btn red" type="submit">Revoke</button>'
+            f'</form></td></tr>')
+    table = (
+        '<div style="overflow-x:auto">'
+        '<table class="tbl" style="width:100%;margin:12px 0">'
+        '<thead><tr><th>Label</th><th>Prefix</th><th>Created</th>'
+        '<th>Last used</th><th></th></tr></thead><tbody>'
+        + ("".join(rows) if rows else
+           '<tr><td colspan="5" class="muted">No API keys yet.</td></tr>')
+        + '</tbody></table></div>')
+    docs = f'''
+<details style="margin-top:16px">
+<summary style="cursor:pointer;font-weight:600">API usage</summary>
+<p class="muted" style="font-size:13px">Send the key as
+<code>Authorization: Bearer &lt;key&gt;</code> or <code>X-API-Key: &lt;key&gt;</code>.
+Every call is limited to this company's routers. Passwords are never returned.</p>
+<pre style="white-space:pre-wrap;font-size:12px;background:var(--surface-2);padding:12px;border-radius:8px;overflow:auto"># List this company's devices
+curl -sS -H "Authorization: Bearer $EMT_KEY" {esc(base)}/api/v1/devices
+
+# Device details, status and alerts
+curl -sS -H "Authorization: Bearer $EMT_KEY" {esc(base)}/api/v1/devices/HQ-Router
+
+# Add a device
+curl -sS -X POST -H "Authorization: Bearer $EMT_KEY" -H "Content-Type: application/json" \\
+  -d '{{"name":"Branch-1","host":"203.0.113.10","username":"admin","password":"secret"}}' \\
+  {esc(base)}/api/v1/devices
+
+# Read interfaces (live)
+curl -sS -H "Authorization: Bearer $EMT_KEY" {esc(base)}/api/v1/devices/HQ-Router/interfaces
+
+# Preview then apply a feature (scripts example)
+curl -sS -X POST -H "Authorization: Bearer $EMT_KEY" -H "Content-Type: application/json" \\
+  -d '{{"apply":false,"new_name":"hello","new_source":":log info hi"}}' \\
+  {esc(base)}/api/v1/devices/HQ-Router/features/scripts
+
+# Run a RouterOS API command
+curl -sS -X POST -H "Authorization: Bearer $EMT_KEY" -H "Content-Type: application/json" \\
+  -d '{{"path":"/interface","command":"print"}}' \\
+  {esc(base)}/api/v1/devices/HQ-Router/command
+
+# Run RouterOS script source
+curl -sS -X POST -H "Authorization: Bearer $EMT_KEY" -H "Content-Type: application/json" \\
+  -d '{{"source":":put [/system identity get name]"}}' \\
+  {esc(base)}/api/v1/devices/HQ-Router/script
+</pre>
+<p class="muted" style="font-size:13px">Other useful paths:
+<code>GET .../status</code>, <code>.../alerts</code>, <code>.../snapshot</code>,
+<code>GET .../features</code>, <code>PUT/PATCH/DELETE .../devices/{{name}}</code>.
+A suspended company receives HTTP 402.</p>
+</details>'''
+    return (
+        f'<div class="box" id="api-keys"><h2 style="margin-top:0">API keys</h2>'
+        f'<p class="muted" style="margin-top:0">Create a key so an external '
+        f'program can manage this company\'s MikroTik routers over the REST API. '
+        f'The key is shown once. Store it somewhere safe.</p>'
+        f'<form method="POST" action="/account" style="display:flex;gap:8px;'
+        f'flex-wrap:wrap;align-items:end;margin-bottom:8px">'
+        f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+        f'<input type="hidden" name="action" value="api_key_create">'
+        f'<label class="f">Label<br><input name="label" maxlength="80" '
+        f'placeholder="e.g. Office automation" required '
+        f'style="min-width:220px"></label>'
+        f'<button class="btn" type="submit">Create API key</button>'
+        f'</form>'
+        f'{table}{docs}</div>')
+
+
+def _render_new_api_key(user, raw_key: str, label: str) -> str:
+    """Shown once, immediately after a key is created."""
+    inner = (
+        f'<div class="wrap"><h1>API key created</h1>'
+        f'<div class="box">'
+        f'<p>Copy this key now. It will not be shown again.</p>'
+        f'<p class="muted">Label: <b>{esc(label)}</b></p>'
+        f'<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">'
+        f'<input id="emt-api-key" readonly value="{esc(raw_key)}" '
+        f'style="flex:1;min-width:240px;font-family:ui-monospace,monospace">'
+        f'<button class="btn" type="button" id="emt-api-copy">Copy</button>'
+        f'</div>'
+        f'<p style="margin-top:16px"><a class="btn" href="/account#api-keys">'
+        f'Back to API keys</a></p>'
+        f'</div></div>'
+        f'<script>(function(){{'
+        f'var b=document.getElementById("emt-api-copy");'
+        f'var i=document.getElementById("emt-api-key");'
+        f'function ok(){{b.textContent="Copied";}}'
+        f'b.onclick=function(){{'
+        f'if(navigator.clipboard&&window.isSecureContext){{'
+        f'navigator.clipboard.writeText(i.value).then(ok);return;}}'
+        f'i.select();try{{document.execCommand("copy");ok();}}catch(e){{}}'
+        f'}};}})();</script>')
+    return _page("API key created", _header(user, "/account") + inner)
+
+
 def _render_account(user, csrf: str, msg: str = "", error: str = "",
                     org: dict | None = None, bill=None,
                     device_count: int = 0,
                     yoco_on: bool = False, twofa=None,
-                    telegram_html: str = "") -> str:
+                    telegram_html: str = "",
+                    api_html: str = "") -> str:
     note = _flash(msg, error)
     org_name = user.get("org_name", "")
     uname_row = (f'<p>Username <span class="muted">(your existing login — you can '
@@ -663,6 +784,7 @@ def _render_account(user, csrf: str, msg: str = "", error: str = "",
         f'{plan_box}{personal_box}{_two_factor_box(user, csrf, twofa)}'
         f'{alerts_box}'
         f'{company_box}'
+        f'{api_html}'
         f'</div>')
     return _page("My account", _header(user, "/account") + inner)
 
