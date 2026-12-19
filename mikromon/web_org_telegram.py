@@ -14,6 +14,8 @@ from html import escape
 
 from .notify.telegram import (
     acknowledge_updates, bot_username, platform_bot_token, recent_updates)
+from .notify.telegram_prefs import (preference_controls, prefs_from_form,
+                                    prefs_saved_text)
 from .web_telegram import frequency_controls
 
 log = logging.getLogger(__name__)
@@ -180,6 +182,17 @@ def save_from_form(auth, org_id: int, flat) -> str:
     return "Telegram chat ids saved. Alerts stay off until you enable them."
 
 
+def save_prefs(auth, org_id: int, flat) -> tuple:
+    """Save which Telegram alert types this company wants.
+
+    (ok, message). Does not touch chat ids, the Enabled switch, or the
+    follow-up interval. Dashboard monitoring and email are unchanged.
+    """
+    prefs = prefs_from_form(flat)
+    auth.set_org_telegram(org_id, message_types=prefs)
+    return True, prefs_saved_text(prefs)
+
+
 def save_frequency(auth, org_id: int, flat) -> tuple:
     """Set how often this company is reminded while a site stays down.
 
@@ -258,6 +271,7 @@ def settings_box(auth, org_id: int, csrf: str, fallback=None,
         f'<h3 style="margin:20px 0 8px" id="telegram">Telegram alerts</h3>'
         f'{note}{link}'
         f'{frequency_controls(cfg.get("frequency"), csrf, "/account/telegram")}'
+        f'{preference_controls(cfg.get("message_types"), csrf, "/account/telegram")}'
         f'<form method="POST" action="/account/telegram">'
         f'<input type="hidden" name="csrf" value="{c}">'
         f'<input type="hidden" name="action" value="save">'

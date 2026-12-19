@@ -1477,24 +1477,30 @@ class AuthStore:
     def get_org_telegram(self, org_id: int) -> dict:
         """This org's Telegram alert settings, or a disabled empty record.
 
-        Shape: {chat_ids, enabled, connect, frequency}. `frequency` is seconds
-        between follow-up reminders while a site stays down (0 = off, the
-        first alert only). Older rows have no frequency and read as off,
-        which is what "instant, and nothing repeated" already did. A value
-        saved by the previous preset list (including 5 minutes) is kept.
+        Shape: {chat_ids, enabled, connect, frequency, message_types}.
+        `frequency` is seconds between follow-up reminders while a site stays
+        down (0 = off, the first alert only). Older rows have no frequency
+        and read as off, which is what "instant, and nothing repeated"
+        already did. A value saved by the previous preset list (including
+        5 minutes) is kept.
+        `message_types` is which Telegram alert categories this company
+        wants. A row with no saved filter reads as every category on.
         The platform bot token is never stored here.
         """
         from .notify.telegram import frequency_seconds
+        from .notify.telegram_prefs import normalize_prefs
         d = self._telegram_raw(org_id)
         ids = [str(x).strip() for x in (d.get("chat_ids") or [])
                if str(x).strip()]
         connect = d.get("connect") if isinstance(d.get("connect"), dict) else None
         return {"chat_ids": ids, "enabled": bool(d.get("enabled")),
                 "connect": connect,
-                "frequency": frequency_seconds(d.get("frequency"))}
+                "frequency": frequency_seconds(d.get("frequency")),
+                "message_types": normalize_prefs(d.get("message_types"))}
 
     def set_org_telegram(self, org_id: int, *, chat_ids=None, enabled=None,
-                         connect=_UNSET, frequency=_UNSET, _claim=True) -> dict:
+                         connect=_UNSET, frequency=_UNSET,
+                         message_types=_UNSET, _claim=True) -> dict:
         """Merge and seal this org's Telegram settings. Omitted fields stay.
 
         `connect` is the pending deep-link claim ({code, expires}). Pass None
@@ -1504,13 +1510,18 @@ class AuthStore:
         `frequency` is the follow-up interval in seconds: 0 for off, or any
         whole number of minutes from 1 minute through 7 days. The first
         alert is always immediate. An unknown value is ignored.
+        `message_types` is the Telegram category filter. Omitted keeps a
+        filter already saved, and leaves an unsaved filter unsaved so the
+        default (every category on) still applies.
         """
         from .notify.telegram import frequency_choice
+        from .notify.telegram_prefs import normalize_prefs
+        raw = self._telegram_raw(org_id)
         cur = self.get_org_telegram(org_id)
         if chat_ids is not None:
             seen, ids = set(), []
-            for raw in chat_ids:
-                cid = str(raw).strip()
+            for item in chat_ids:
+                cid = str(item).strip()
                 if cid and cid not in seen:
                     seen.add(cid)
                     ids.append(cid)
@@ -1527,6 +1538,10 @@ class AuthStore:
                    "frequency": int(cur.get("frequency") or 0)}
         if cur.get("connect"):
             payload["connect"] = cur["connect"]
+        if message_types is not _UNSET:
+            payload["message_types"] = normalize_prefs(message_types)
+        elif isinstance(raw.get("message_types"), dict) and raw.get("message_types"):
+            payload["message_types"] = normalize_prefs(raw.get("message_types"))
         sealed = self._seal_telegram_blob(payload)
         with self._lock:
             self.db.execute(

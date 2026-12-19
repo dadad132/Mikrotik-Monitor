@@ -151,6 +151,10 @@ class OrgTelegramNotifier(Notifier):
                     with self._lock:
                         self._clock(org_id).clear()
                     continue
+                from .telegram_prefs import filter_alerts
+                org_alerts = filter_alerts(org_alerts, cfg.get("message_types"))
+                if not org_alerts:
+                    continue
                 org = auth.org(org_id) or {}
                 text = format_org_message(org.get("name") or "", org_alerts)
                 self._deliver(token, chats, text)
@@ -197,8 +201,10 @@ class OrgTelegramNotifier(Notifier):
                 interval = frequency_seconds(cfg.get("frequency"))
                 chats = self._exclusive_chats(
                     owners, org_id, cfg.get("chat_ids"))
+                from .telegram_prefs import followups_allowed
                 if (org_id in suspended or interval <= 0
-                        or not cfg.get("enabled") or not chats):
+                        or not cfg.get("enabled") or not chats
+                        or not followups_allowed(cfg.get("message_types"))):
                     with self._lock:
                         self._clock(org_id).clear()
                     continue

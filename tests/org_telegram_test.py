@@ -37,6 +37,7 @@ from mikromon.notify.org_telegram import (OrgTelegramNotifier,  # noqa: E402
                                           send_org_test)
 from mikromon.notify.telegram import (TelegramNotifier,  # noqa: E402
                                       effective_telegram, platform_bot_token)
+from mikromon.notify.telegram_prefs import default_prefs  # noqa: E402
 from mikromon.web import _render_device_provision  # noqa: E402
 from mikromon.web_auth import _render_guide  # noqa: E402
 from mikromon.web_org_telegram import (check_connection, deep_link,  # noqa: E402
@@ -126,7 +127,7 @@ org_b = auth.signup("b@org.test", "secret123", "Beta")
 blank = auth.get_org_telegram(org_a)
 check("a new org has Telegram off and no chats",
       blank == {"chat_ids": [], "enabled": False, "connect": None,
-                "frequency": 0})
+                "frequency": 0, "message_types": default_prefs()})
 
 saved = auth.set_org_telegram(org_a, chat_ids=["42", "42", " 77 "],
                               enabled=False)

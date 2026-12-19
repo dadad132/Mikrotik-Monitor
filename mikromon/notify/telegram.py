@@ -215,6 +215,7 @@ def effective_telegram(auth, fallback) -> dict | None:
                 "min_severity": Severity.parse(d.get("min_severity") or "WARNING", Severity.WARNING),
                 "api_base": "https://api.telegram.org",
                 "frequency": frequency_seconds(d.get("frequency")),
+                "message_types": d.get("message_types"),
             }
             # Absent means "not recorded yet" (fall back to the super
             # admin's company). Present but unusable means "do not guess".
@@ -229,6 +230,7 @@ def effective_telegram(auth, fallback) -> dict | None:
             "min_severity": fallback.min_severity,
             "api_base": fallback.api_base,
             "frequency": frequency_seconds(getattr(fallback, "frequency", 0)),
+            "message_types": getattr(fallback, "message_types", None),
         }
     return None
 
@@ -470,6 +472,7 @@ class TelegramNotifier(Notifier):
             f["min_severity"] = Severity.parse(f.get("min_severity") or "WARNING", Severity.WARNING)
             f.setdefault("api_base", "https://api.telegram.org")
             f["frequency"] = frequency_seconds(f.get("frequency"))
+            f.setdefault("message_types", None)
             return f
         if self.auth_db:
             try:
@@ -681,6 +684,10 @@ class TelegramNotifier(Notifier):
         kept = [a for a in alerts if a.severity >= s["min_severity"]]
         if not kept:
             return
+        from .telegram_prefs import filter_alerts
+        kept = filter_alerts(kept, s.get("message_types"))
+        if not kept:
+            return
         scope = self._delivery_scope(s)
         if scope is None:
             with self._lock:
@@ -722,6 +729,14 @@ class TelegramNotifier(Notifier):
             return
         interval = frequency_seconds(s.get("frequency"))
         if interval <= 0:
+            with self._lock:
+                self._followups.clear()
+            return
+        from .telegram_prefs import followups_allowed
+        if not followups_allowed(s.get("message_types")):
+            # Offline alerts are off for this chat. Forget the clock so
+            # turning them back on waits a full interval, same as Telegram
+            # being switched off.
             with self._lock:
                 self._followups.clear()
             return
