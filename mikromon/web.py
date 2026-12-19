@@ -15,6 +15,7 @@ Endpoints:
   GET  /metrics          Prometheus (admin session, or ?token=/Bearer metrics_token)
   GET  /health           "ok"
   POST /api/v1/edr/alerts  antivirus agent reports (Bearer: the company's agent key)
+  /api/v1/...            company REST API (Bearer / X-API-Key: a company API key)
 """
 from __future__ import annotations
 
@@ -57,6 +58,7 @@ from .web_auth import (
     _render_login_2fa, _render_2fa_setup, _render_recovery_codes,
     _two_factor_why,
     _render_login, _render_signup, _render_account,
+    _api_keys_box, _render_new_api_key,
     _render_forgot, _render_forgot_sent, _render_forgot_reset,
     _render_forgot_invalid,
     _render_admin, _render_guide,
@@ -9555,6 +9557,22 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             # that writes a body looks at self.command first.
             self.do_GET()
 
+        def do_PUT(self):
+            return self._company_api_method("PUT")
+
+        def do_PATCH(self):
+            return self._company_api_method("PATCH")
+
+        def do_DELETE(self):
+            return self._company_api_method("DELETE")
+
+        def _company_api_method(self, method):
+            from .web_api import is_company_api_path
+            path = urlparse(self.path).path
+            if is_company_api_path(path):
+                return self._company_api(method)
+            return self._send(405, "method not allowed")
+
         def _serve_seo(self, path):
             """robots.txt, the sitemap and llms.txt, with this server's own
             address in them."""
@@ -9829,6 +9847,12 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             if path == "/api/v1/edr/threats":
                 return self._serve_edr_threats(url)
 
+            # Company REST API: the caller's API key is the authority, not a
+            # browser session. Bound to the key's company on every request.
+            from .web_api import is_company_api_path
+            if is_company_api_path(path):
+                return self._company_api("GET")
+
             # "Choose your region" — other independent mikromon deployments a
             # visitor can jump to, superadmin-configured (Platform admin).
             # Public: shown before anyone's logged in, same as /signup/login.
@@ -10014,6 +10038,14 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     twofa=self._twofa_view(user),
                     telegram_html=(_org_telegram.settings_box(
                         auth, user["org_id"], _csrf, telegram_cfg)
+                        if auth and _own else ""),
+                    api_html=(_api_keys_box(
+                        user, _csrf,
+                        auth.list_api_keys(user["org_id"]) if auth else [],
+                        _public_base(auth).rstrip("/") or (
+                            ("https" if self._is_https() else "http")
+                            + "://" + (self.headers.get("Host")
+                                       or "localhost")))
                         if auth and _own else "")),
                     "text/html; charset=utf-8")
             if path == "/guide":
@@ -16371,6 +16403,9 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             # No session either: the company's agent key is the authority.
             if path == "/api/v1/edr/alerts":
                 return self._post_edr_alert()
+            from .web_api import is_company_api_path
+            if is_company_api_path(path):
+                return self._company_api("POST")
             if path == "/signup":
                 return self._post_signup()
             if path == "/signup/verify":
@@ -18532,6 +18567,86 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 log.exception("could not record tip dismissal")
             return self._redirect(back)
 
+        def _company_api(self, method):
+            """JSON REST for a company's own routers, authenticated by API key."""
+            from . import web_api
+
+            def host_problem(host, names, current, user):
+                if not devices_db:
+                    return ""
+                hub = _hub_load(_hub_path(devices_db))
+                return _device_host_problem(
+                    host, names, current, hub,
+                    server_ips=_server_own_ips(hub))
+
+            def provision_placeholder(raw):
+                raw = dict(raw)
+                hub_file = _hub_path(devices_db)
+                hub = _hub_load(hub_file)
+                hub.setdefault("subnet", _HUB_SUBNET_DEFAULT)
+                raw["host"] = _alloc_tunnel_ip(hub, raw["name"])
+                _hub_save(hub_file, hub)
+                raw["use_ssl"] = False
+                raw["api_port"] = 8728
+                return raw
+
+            def safe_apply(pusher, plan, *, slug, device, user="", org_id=None):
+                hub_ip = (_hub_tunnel_ip(_hub_load(_hub_path(devices_db)))
+                          if devices_db else "")
+                return _safe_apply(
+                    pusher, plan, slug=slug, device=device, hub_ip=hub_ip,
+                    safe=False, tracker=safemode, user=user, org_id=org_id)
+
+            helpers = {
+                "free_device_name": self._free_device_name,
+                "host_problem": host_problem,
+                "device_cap": self._device_cap,
+                "org_device_count": self._org_device_count,
+                "provision_placeholder": provision_placeholder,
+                "carry_identity": self._carry_identity,
+                "try_offboard": self._try_offboard,
+                "shared_release": self._shared_release,
+                "purge_device_data": self._purge_device_data,
+                "auditlog": self._auditlog,
+                "safe_apply": safe_apply,
+            }
+            return web_api.handle(
+                self, method, auth=auth, billing=billing,
+                devices_db=devices_db, defaults=defaults,
+                metrics_db=metrics_db, state_file=state_file,
+                helpers=helpers)
+
+        def _post_api_key_create(self, flat, user):
+            if not AuthStore.is_owner(user):
+                return self._send(403, "forbidden")
+            try:
+                rec = auth.create_api_key(
+                    user["org_id"], user["id"], flat.get("label", ""))
+            except ValueError as exc:
+                return self._redirect("/account?error=" + quote(str(exc))
+                                      + "#api-keys")
+            log.info("API key %s created for org %s by %s",
+                     rec["id"], user["org_id"], user.get("login"))
+            return self._send(
+                200, _render_new_api_key(user, rec["key"], rec["label"]),
+                "text/html; charset=utf-8",
+                {"Cache-Control": "no-store"})
+
+        def _post_api_key_revoke(self, flat, user):
+            if not AuthStore.is_owner(user):
+                return self._send(403, "forbidden")
+            try:
+                kid = int(flat.get("key_id") or 0)
+            except (TypeError, ValueError):
+                kid = 0
+            if not kid or not auth.revoke_api_key(user["org_id"], kid):
+                return self._redirect("/account?error=" + quote(
+                    "That API key could not be revoked.") + "#api-keys")
+            log.info("API key %s revoked for org %s by %s",
+                     kid, user["org_id"], user.get("login"))
+            return self._redirect("/account?ok=" + quote(
+                "API key revoked.") + "#api-keys")
+
         def _post_account(self):
             user = self._user()
             if not user:
@@ -18544,6 +18659,10 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 if not AuthStore.is_owner(user):
                     return self._send(403, "forbidden")
                 return self._post_company(flat, user)
+            if action == "api_key_create":
+                return self._post_api_key_create(flat, user)
+            if action == "api_key_revoke":
+                return self._post_api_key_revoke(flat, user)
             if action == "alerts":
                 # Any logged-in person sets this for themselves; what they
                 # then receive is decided by what they are allowed to see,

@@ -277,6 +277,7 @@ class AuthStore:
             "key TEXT PRIMARY KEY, value TEXT NOT NULL)")
         self._pending_tables()
         self._password_reset_tables()
+        self._api_key_tables()
         self.db.commit()
         self._seal_settings()
 
@@ -2019,6 +2020,150 @@ class AuthStore:
                 out.append(name)
                 seen.add(name)
         return out
+
+    # ----- company REST API keys -------------------------------------------
+    # High-entropy tokens for external programs. Only a SHA-256 hash is kept
+    # (the same approach as the antivirus agent keys): the raw key is shown
+    # once, at creation, and never again. Each key is bound to one company
+    # (org_id) and can never act for another.
+    API_KEY_PREFIX = "emt_"
+    API_KEY_MAX_PER_ORG = 25
+    API_KEY_LABEL_MAX = 80
+
+    def _api_key_tables(self) -> None:
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS api_keys ("
+            "id INTEGER PRIMARY KEY, "
+            "org_id INTEGER NOT NULL, "
+            "user_id INTEGER NOT NULL, "
+            "label TEXT NOT NULL, "
+            "prefix TEXT NOT NULL, "
+            "key_hash TEXT NOT NULL UNIQUE, "
+            "created REAL NOT NULL, "
+            "last_used REAL, "
+            "revoked REAL)")
+        self.db.execute(
+            "CREATE INDEX IF NOT EXISTS ix_api_keys_org "
+            "ON api_keys(org_id)")
+
+    @staticmethod
+    def hash_api_key(key: str) -> str:
+        return hashlib.sha256((key or "").strip().encode("utf-8")).hexdigest()
+
+    def create_api_key(self, org_id: int, user_id: int, label: str,
+                       now: float | None = None) -> dict:
+        """Mint a key for this company. Returns the public row plus `key`
+        (the raw token). The raw token is not stored."""
+        label = (label or "").strip()
+        if not label:
+            raise ValueError("Give the key a label so you can tell them apart.")
+        if len(label) > self.API_KEY_LABEL_MAX:
+            raise ValueError(
+                f"Keep the label to {self.API_KEY_LABEL_MAX} characters.")
+        org_id, user_id = int(org_id), int(user_id)
+        now = time.time() if now is None else now
+        raw = self.API_KEY_PREFIX + secrets.token_urlsafe(32)
+        prefix = raw[:len(self.API_KEY_PREFIX) + 6]
+        with self._lock:
+            n = self.db.execute(
+                "SELECT COUNT(*) FROM api_keys WHERE org_id = ? "
+                "AND revoked IS NULL", (org_id,)).fetchone()[0]
+            if n >= self.API_KEY_MAX_PER_ORG:
+                raise ValueError(
+                    f"This company already has {self.API_KEY_MAX_PER_ORG} "
+                    "API keys. Revoke one before creating another.")
+            cur = self.db.execute(
+                "INSERT INTO api_keys (org_id, user_id, label, prefix, "
+                "key_hash, created) VALUES (?, ?, ?, ?, ?, ?)",
+                (org_id, user_id, label, prefix, self.hash_api_key(raw), now))
+            self.db.commit()
+            kid = int(cur.lastrowid)
+        return {"id": kid, "org_id": org_id, "user_id": user_id,
+                "label": label, "prefix": prefix, "created": now,
+                "last_used": None, "key": raw}
+
+    def list_api_keys(self, org_id: int) -> list:
+        """Active keys for this company: label, prefix, dates. Never the
+        hash or the raw token."""
+        rows = self.db.execute(
+            "SELECT id, org_id, user_id, label, prefix, created, last_used "
+            "FROM api_keys WHERE org_id = ? AND revoked IS NULL "
+            "ORDER BY created DESC", (int(org_id),)).fetchall()
+        return [{"id": r[0], "org_id": r[1], "user_id": r[2], "label": r[3],
+                 "prefix": r[4], "created": r[5], "last_used": r[6]}
+                for r in rows]
+
+    def revoke_api_key(self, org_id: int, key_id: int,
+                       now: float | None = None) -> bool:
+        now = time.time() if now is None else now
+        with self._lock:
+            cur = self.db.execute(
+                "UPDATE api_keys SET revoked = ? WHERE id = ? AND org_id = ? "
+                "AND revoked IS NULL",
+                (now, int(key_id), int(org_id)))
+            self.db.commit()
+        return cur.rowcount > 0
+
+    def lookup_api_key(self, raw: str, now: float | None = None) -> dict | None:
+        """The active key row for this token, or None. Updates last_used."""
+        raw = (raw or "").strip()
+        if (not raw.startswith(self.API_KEY_PREFIX) or len(raw) > 200
+                or len(raw) < 20):
+            return None
+        digest = self.hash_api_key(raw)
+        row = self.db.execute(
+            "SELECT id, org_id, user_id, label, prefix, created, last_used "
+            "FROM api_keys WHERE key_hash = ? AND revoked IS NULL",
+            (digest,)).fetchone()
+        if not row:
+            return None
+        stamp = time.time() if now is None else now
+        with self._lock:
+            self.db.execute(
+                "UPDATE api_keys SET last_used = ? WHERE id = ?",
+                (stamp, row[0]))
+            self.db.commit()
+        return {"id": row[0], "org_id": row[1], "user_id": row[2],
+                "label": row[3], "prefix": row[4], "created": row[5],
+                "last_used": stamp}
+
+    def user_for_api_key(self, rec: dict) -> dict | None:
+        """A user-shaped identity for an API key.
+
+        The key always speaks for its company with full access to that
+        company's devices. If the person who created it has left, the key
+        still works for the company until it is revoked.
+        """
+        if not rec:
+            return None
+        org_id = int(rec["org_id"])
+        if self.org(org_id) is None:
+            return None
+        user = None
+        row = self.db.execute(
+            "SELECT id, username, email, role, org_id, devices, created, "
+            "is_superadmin, alert_optin, totp_on FROM users WHERE id = ?",
+            (int(rec["user_id"]),)).fetchone()
+        if row and int(row[4]) == org_id:
+            user = {"id": row[0], "username": row[1], "email": row[2],
+                    "role": "owner", "org_id": org_id,
+                    "devices": "*", "created": row[6],
+                    "login": row[2] or row[1],
+                    "is_superadmin": bool(row[7]),
+                    "alert_optin": bool(row[8]),
+                    "totp_on": bool(row[9]),
+                    "shared": {}}
+        else:
+            user = {"id": rec["user_id"], "username": None, "email": None,
+                    "role": "owner", "org_id": org_id, "devices": "*",
+                    "created": rec.get("created"),
+                    "login": f"api-key:{rec['id']}",
+                    "is_superadmin": False, "alert_optin": False,
+                    "totp_on": False, "shared": {}}
+        user["org_name"] = self.org_name(org_id)
+        user["_api_key_id"] = rec["id"]
+        user["_api_key"] = True
+        return user
 
     def close(self) -> None:
         with self._lock:
