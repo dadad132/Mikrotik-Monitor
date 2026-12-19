@@ -193,8 +193,11 @@ _paying = dict(_bill, status="active", plan="d10",
 page2 = web_auth._render_billing(
     {"email": "o@x.test", "role": "owner", "org_name": "Alpha"},
     _paying, False, "tok", device_count=3, yoco_on=True)
-check("a company already paying is shown the full monthly price",
-      f'Pay ${_d5["price_usd"]:,.2f} for the month' in page2)
+check("a company already paying is shown the full monthly price, and is "
+      "not offered a first-signup stub or a fresh checkout for the same month",
+      f'${_d5["price_usd"]:,.2f}' in page2
+      and "to the 28th, then" not in page2
+      and "Change your plan" in page2)
 _was = dict(_FX._cache)
 _FX._cache.clear()
 _real_convert = _FX.convert

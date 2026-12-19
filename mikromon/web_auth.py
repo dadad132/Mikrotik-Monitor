@@ -19,7 +19,7 @@ from .billing import (payment_reference, PLANS, GRACE_DAYS,
                       CURRENCY_SYMBOL,
                       TRIAL_DEVICES, _TRIAL_DAYS, TIER_STEP,
                       MAX_TIER_DEVICES, QUOTE_ABOVE_DEVICES, needs_quote,
-                      money, plan_by_name, prorata_applies)
+                      money, plan_by_name, plan_for, prorata_applies)
 from .util import human_bytes
 from .web_shared import (
     _BRAND, _PAGE_CSS, esc, confirm_attr, _flash, _header, _page, _who,
@@ -950,10 +950,10 @@ def _grace_banner_html(days_left: float, contact: dict | None = None) -> str:
     line = _contact_line(contact)
     return (f'<div style="background:#fef3c7;border-bottom:2px solid #d97706;'
             f'padding:10px 20px;text-align:center;font-size:13px;color:#92400e">'
-            f'<b>Subscription lapsed.</b> You have {days} {plural} before your '
-            f'account is locked. '
+            f'<b>Payment due.</b> You have {days} {plural} before your '
+            f'account is paused. '
             + (f'{line} ' if line else "")
-            + f'<a href="/billing" style="color:#92400e;font-weight:700">Upgrade now</a>'
+            + f'<a href="/billing" style="color:#92400e;font-weight:700">Pay now</a>'
             f'</div>')
 
 
@@ -974,7 +974,7 @@ def _change_packet_box(csrf, current_plan, device_count, period_end,
     if pending:
         from_txt = time.strftime("%d %B %Y", time.localtime(pending["from"]))
         return (
-            f'<div class="box"><h2>Packet change booked</h2>'
+            f'<div class="box"><h2>Plan change booked</h2>'
             f'<p style="margin:0 0 10px">You move to '
             f'<b>{esc(pending["label"])}</b> on <b>{esc(from_txt)}</b>. '
             f'Nothing changes before then, and nothing more is owed.</p>'
@@ -988,7 +988,7 @@ def _change_packet_box(csrf, current_plan, device_count, period_end,
     for p in PLANS:
         q = upgrade_quote(cur, p, period_end) if period_end else None
         if cur and p["name"] == cur["name"]:
-            note = "current packet"
+            note = "current plan"
         elif q and q["kind"] == "upgrade":
             note = f'{money(q["due_now"], currency)} now, or free on the {BILLING_DAY}th'
         elif q and q["kind"] == "downgrade":
@@ -1006,14 +1006,13 @@ def _change_packet_box(csrf, current_plan, device_count, period_end,
             f'{f" ({esc(note)})" if note else ""}{esc(fits)}</option>')
 
     return (
-        f'<div class="box"><h2>Change your packet</h2>'
+        f'<div class="box" id="change-plan"><h2>Change your plan</h2>'
         f'<p class="muted" style="margin:0 0 12px">You are on '
-        f'<b>{esc((cur or {}).get("label", "the free packet"))}</b>, renewing '
-        f'<b>{esc(when)}</b>. Every account renews on the '
-        f'{BILLING_DAY}th.</p>'
+        f'<b>{esc((cur or {}).get("label", "the free plan"))}</b>, paid until '
+        f'<b>{esc(when)}</b>.</p>'
         f'<form method="POST" action="/billing/change-plan">'
         f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
-        f'<label class="f">Packet<br>'
+        f'<label class="f">New plan<br>'
         f'<select name="plan" style="width:100%;max-width:420px;padding:7px">'
         f'{"".join(rows)}</select></label>'
         f'<div style="margin-top:14px;display:flex;gap:10px;flex-wrap:wrap">'
@@ -1026,14 +1025,13 @@ def _change_packet_box(csrf, current_plan, device_count, period_end,
         f'background:rgba(148,163,184,0.12);font-size:12px">'
         f'<p style="margin:0 0 6px"><b>Change on the {BILLING_DAY}th</b> '
         f'costs nothing now. Your next invoice is simply the new price. A '
-        f'smaller packet can only be taken this way &mdash; what you have '
-        f'already paid for runs to the end of the month.</p>'
-        f'<p style="margin:0"><b>Change now</b> invoices you the difference '
-        f'between the two packets for the days left in this month, and '
-        f'nothing else. Your renewal date does not move, so you never pay '
-        f'twice for the same days. The bigger packet arrives when that '
-        f'invoice is paid; not paid within {UPGRADE_HOLD_DAYS} days, the '
-        f'request lapses and you can ask again.</p></div></div>')
+        f'smaller plan can only start then, because this month is already '
+        f'paid.</p>'
+        f'<p style="margin:0"><b>Change now</b> invoices only the difference '
+        f'for the days left this month. Your renewal date does not move. '
+        f'The bigger plan starts when that invoice is paid. If it is not '
+        f'paid within {UPGRADE_HOLD_DAYS} days, the request lapses and you '
+        f'can ask again.</p></div></div>')
 
 
 def _fitting_tier(device_count: int):
@@ -1063,12 +1061,12 @@ def _quote_request_box(csrf: str, device_count: int = 0) -> str:
     """
     over = needs_quote(device_count)
     prompt = (f'You are monitoring {device_count} devices, which is past the '
-              f'largest packet. Tell us what you need and the team will come '
-              f'back to you with a quote.'
+              f'largest plan. Tell us what you need and we will come back '
+              f'to you with a quote.'
               if over else
-              f'Packets go up to {MAX_TIER_DEVICES} devices. If you need more '
-              f'than that, ask for a quote and the team will put together '
-              f'pricing that fits.')
+              f'Plans go up to {MAX_TIER_DEVICES} devices. If you need more '
+              f'than that, ask for a quote and we will put together pricing '
+              f'that fits.')
     return (
         f'<div class="box"'
         + (' style="border-color:#2563eb"' if over else '')
@@ -1150,7 +1148,7 @@ def _waiting_box(orders, csrf: str = "", reference: str = "",
                 f'gap:12px;flex-wrap:wrap"><div><b>{esc(what)}</b> &middot; '
                 f'{_order_usd(o, plan)} waiting for payment'
                 f'<div class="muted" style="font-size:13px">The bigger '
-                f'packet arrives the moment it is paid.{how} Not paid by '
+                f'plan starts as soon as it is paid.{how} Not paid by '
                 f'<b>{esc(until)}</b>, the request lapses and you stay'
                 f'{stay}; you can ask again.</div></div>'
                 f'<div style="display:flex;gap:8px;flex-wrap:wrap">{pay}'
@@ -1189,8 +1187,8 @@ def _owed_box(order, reference: str = "", grace_end=None) -> str:
             f'gap:12px;flex-wrap:wrap"><div><b>Invoice for {esc(what)}</b> '
             f'&middot; {_order_usd(order, plan)} overdue'
             + (f' since {esc(due)}' if due else "")
-            + f'<div class="muted" style="font-size:13px">The month it was '
-            f'for has started, so it is owed in full.{when}{how}</div></div>'
+            + f'<div class="muted" style="font-size:13px">This month has '
+            f'already started, so the invoice is owed in full.{when}{how}</div></div>'
             f'<div style="display:flex;gap:8px;flex-wrap:wrap">{pay}{view}'
             f'</div></div>')
 
@@ -1209,7 +1207,10 @@ def _orders_box(orders) -> str:
         when = time.strftime("%d %b %Y", time.localtime(
             o.get("paid") or o.get("created") or 0))
         plan = plan_by_name(o.get("plan", ""))
-        what = (f'{plan["devices"]} devices' if plan else o.get("plan", "?"))
+        if str(o.get("plan") or "") == "quoted":
+            what = "Custom quote"
+        else:
+            what = (f'{plan["devices"]} devices' if plan else o.get("plan", "?"))
         months = int(o.get("months") or 1)
         upgrade = o.get("kind") == "upgrade"
         span = ("upgrade for the rest of the month" if upgrade else
@@ -1229,9 +1230,9 @@ def _orders_box(orders) -> str:
             act = (
                 '<span style="display:inline-flex;gap:6px;flex-wrap:wrap">'
                 f'<a class="btn ghost" style="padding:4px 12px" '
-                f'href="/billing/invoice?id={int(o["id"])}">Invoice</a>'
+                f'href="/billing/invoice?id={int(o["id"])}">View</a>'
                 f'<a class="btn ghost" style="padding:4px 12px" '
-                f'href="/billing/payslip.pdf?id={int(o["id"])}">Payslip</a>'
+                f'href="/billing/payslip.pdf?id={int(o["id"])}">Download</a>'
                 '</span>')
         elif o.get("status") == "lapsed" and not upgrade:
             state = ('<span class="muted">Lapsed &mdash; the month it was '
@@ -1250,26 +1251,26 @@ def _orders_box(orders) -> str:
                      'new packet</span>')
             act = ""
         elif o.get("pay_link"):
-            state = '<span style="color:var(--warning-text)">Waiting for payment</span>'
+            state = '<span class="badge warn">Due</span>'
             act = (f'<a class="btn" style="padding:4px 12px" '
                    f'href="{esc(o["pay_link"])}">Pay</a>')
         elif o.get("due") and not upgrade:
             # A renewal invoice, raised before its 28th. It used to read
             # "Not completed" with nothing to click: the one row a company
             # paying by transfer needed to open.
-            state = '<span style="color:var(--warning-text)">Waiting for payment</span>'
+            state = '<span class="badge warn">Due</span>'
             act = (f'<a class="btn ghost" style="padding:4px 12px" '
-                   f'href="/billing/invoice?id={int(o["id"])}">Invoice</a>')
+                   f'href="/billing/invoice?id={int(o["id"])}">View</a>')
         else:
-            state = '<span class="muted">Not completed</span>'
+            state = '<span class="badge warn">Pending</span>'
             act = ""
         rows += (f'<tr><td>{esc(when)}</td>'
                  f'<td>{esc(what)} &middot; {esc(span)}</td>'
                  f'<td style="white-space:nowrap">{amount}</td>'
                  f'<td>{state}</td><td>{act}</td></tr>')
-    return (f'<div class="box"><h2>Payments</h2>'
-            f'<table><thead><tr><th>Date</th><th>What</th><th>Amount</th>'
-            f'<th><span class="sr-only">Actions</span></th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>{rows}</tbody></table>'
+    return (f'<div class="box" id="invoices"><h2>Invoices &amp; payments</h2>'
+            f'<table><thead><tr><th>Date</th><th>Description</th><th>Amount</th>'
+            f'<th>Status</th><th><span class="sr-only">Actions</span></th></tr></thead><tbody>{rows}</tbody></table>'
             f'</div>')
 
 
@@ -1741,20 +1742,174 @@ def _pending_from_row(bill) -> dict | None:
             "from": float((bill or {}).get("pending_from") or 0.0)}
 
 
+def _quoted_account(bill) -> bool:
+    """A company whose price was agreed, rather than picked from the list."""
+    b = bill or {}
+    return (str(b.get("plan") or "") == "quoted"
+            or int(b.get("custom_cents") or 0) > 0)
+
+
+def _day(ts, fmt="%d %b %Y") -> str:
+    if not ts:
+        return ""
+    try:
+        return time.strftime(fmt, time.localtime(float(ts)))
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def _devices_label(n) -> str:
+    n = int(n or 0)
+    if not n:
+        return "unlimited devices"
+    return f"{n} device" if n == 1 else f"{n} devices"
+
+
+def _open_upgrade(orders):
+    for o in orders or []:
+        if o.get("kind") == "upgrade" and o.get("status") not in (
+                "paid", "cancelled", "lapsed", "replaced"):
+            return o
+    return None
+
+
+def _how_billing_works(first_time: bool, quoted: bool) -> str:
+    """The rules, tucked away so the main view stays short."""
+    from .billing import BILLING_DAY, UPGRADE_HOLD_DAYS
+    lines = [
+        f"Every account is billed monthly and renews on the {BILLING_DAY}th.",
+    ]
+    if first_time:
+        lines.append(
+            f"Your first payment covers only the days until the "
+            f"{BILLING_DAY}th. After that, each payment is a full month.")
+    else:
+        lines.append(
+            "You pay the full monthly price. The shorter first-month price "
+            "is only for a company signing up for the first time.")
+    if quoted:
+        lines.append(
+            "A custom quote is billed at the agreed monthly amount, in full.")
+    else:
+        lines.append(
+            "To move up a plan this month, you pay only the difference for "
+            "the days left. Your renewal date stays the same.")
+        lines.append(
+            f"A smaller plan starts on the next {BILLING_DAY}th, because "
+            f"this month is already paid.")
+        lines.append(
+            f"An upgrade invoice must be paid within {UPGRADE_HOLD_DAYS} "
+            f"days, or the request lapses and you can ask again.")
+    lines.append(
+        "If you cancel, you keep access until the date you have already "
+        "paid for.")
+    items = "".join(f"<li>{esc(line)}</li>" for line in lines)
+    return (f'<details class="bill-how box"><summary>How billing works'
+            f'</summary><ul>{items}</ul></details>')
+
+
+def _plan_cards(bill, status, plan_name, device_count, owed, yoco_on,
+                card_rate_ok, pf_enabled, csrf, first_time, paid_running):
+    """Scannable plan cards: current plan, size, monthly price, action."""
+    from .billing import BILLING_DAY, first_payment_quote
+
+    fits = _fitting_tier(device_count)
+    cards = ""
+    for p in PLANS:
+        is_current = (status in ("active", "trialing")
+                      and plan_name == p["name"])
+        fit = bool(fits and p["name"] == fits["name"] and not is_current)
+        cls = "bill-plan"
+        if is_current:
+            cls += " current"
+        elif fit:
+            cls += " fits"
+        badge = ""
+        if is_current:
+            badge = '<span class="badge ok">Current plan</span>'
+        elif fit:
+            badge = (f'<span class="badge warn">Fits your '
+                     f'{device_count} device'
+                     f'{"" if device_count == 1 else "s"}</span>')
+        btn = ""
+        price_note = ""
+        if is_current:
+            btn = ""
+        elif owed:
+            btn = ""
+        elif paid_running:
+            btn = ('' if p["devices"] >= device_count else
+                   f'<div class="muted">Too small for your '
+                   f'{device_count} devices</div>')
+        elif yoco_on:
+            q = first_payment_quote(p["price_usd"]) if first_time else None
+            if q and q["amount"] < q["full"]:
+                to = time.strftime("%d %b", time.localtime(q["period_end"]))
+                label = f'Pay ${q["amount"]:,.2f} to {to}'
+                price_note = (f'<div class="muted">{q["days"]} day'
+                              f'{"" if q["days"] == 1 else "s"} to the '
+                              f'{BILLING_DAY}th, then ${p["price_usd"]:,.2f} '
+                              f'a month</div>')
+            else:
+                label = f'Pay ${p["price_usd"]:,.2f} for the month'
+            btn = (f'<button class="btn" type="submit" name="plan" '
+                   f'value="{esc(p["name"])}">{label}</button>{price_note}'
+                   if card_rate_ok else
+                   '<div class="muted">Card payment is unavailable right '
+                   'now. Please pay by bank transfer.</div>')
+        elif pf_enabled:
+            btn = (f'<form method="POST" action="/billing/subscribe">'
+                   f'<input type="hidden" name="csrf" value="{csrf}">'
+                   f'<input type="hidden" name="plan" value="{esc(p["name"])}">'
+                   f'<button class="btn" type="submit">Subscribe</button>'
+                   f'</form>')
+        cards += (
+            f'<div class="{cls}" data-devices="{p["devices"]}">'
+            f'<div class="nm">{esc(p["label"])}</div>'
+            f'{badge}'
+            f'<div class="price">${p["price_usd"]:,.2f} <span>/ month</span></div>'
+            f'<div class="act">{btn}</div></div>')
+    return cards
+
+
+def _quoted_plan_box(bill) -> str:
+    """What a quoted company needs to see: the deal they agreed, not the
+    standard list they are not on."""
+    plan = plan_for(bill or {}) or {}
+    devices = int((bill or {}).get("device_limit") or plan.get("devices") or 0)
+    price = plan.get("price_usd") or (
+        int((bill or {}).get("custom_cents") or 0) / 100)
+    label = (plan.get("label") or (bill or {}).get("custom_label")
+             or "Custom quote")
+    until = _day((bill or {}).get("current_period_end"), "%d %B %Y")
+    return (
+        f'<div class="box" id="plans"><h2>Your plan</h2>'
+        f'<div class="bill-plan current" data-quoted="1">'
+        f'<div class="nm">{esc(label)}</div>'
+        f'<span class="badge ok">Custom quote</span>'
+        f'<div class="price">{money(price)} <span>/ month</span></div>'
+        + (f'<div class="muted">{_devices_label(devices)}</div>'
+           if _devices_label(devices) not in (label or "") else "")
+        + (f'<div class="muted">Paid until {esc(until)}</div>' if until else "")
+        + f'<p class="muted" style="margin:4px 0 0">This price was agreed '
+        f'for your company. Standard plans do not apply. To change it, '
+        f'ask us for a new quote.</p></div></div>')
+
+
 def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
                     msg: str = "", error: str = "", contact: dict | None = None,
                     device_count: int = 0, yoco_on: bool = False,
                     orders=None, owed=None) -> str:
-    """Billing page: current subscription status, the packet ladder, and the
-    company's own EFT reference for paying by bank transfer.
+    """Billing page: a short summary a client can read at a glance, then
+    plans and invoices.
 
     `owed` is the renewal invoice a company that has fallen behind still
-    owes (billing.outstanding_renewal). It goes at the top, and the packet
+    owes (billing.outstanding_renewal). It goes at the top, and the plan
     buttons wait until it is paid: they would otherwise offer a second,
-    pro rata price for the same month.
+    shorter first-month price for the same month.
 
-    The packet prices render whether or not card payment is configured. What
-    a packet costs is the customer's business; which gateway the server has
+    The plan prices render whether or not card payment is configured. What
+    a plan costs is the customer's business; which gateway the server has
     keys for is not.
     """
     status = (bill or {}).get("status", "none")
@@ -1763,45 +1918,9 @@ def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
     trial_end = (bill or {}).get("trial_end")
     grace_end = (bill or {}).get("grace_period_end")
     pf_token = (bill or {}).get("pf_token") or ""
-
-    # --- status summary box ---
-    if status in ("active", "trialing"):
-        limit_label = (f"{device_limit} device{'s' if device_limit != 1 else ''}"
-                       if device_limit else "unlimited devices")
-        agreed = ""
-        if int((bill or {}).get("custom_cents") or 0) > 0:
-            agreed = (f" &middot; {money(int(bill['custom_cents']) / 100)}"
-                      f"/month")
-        status_html = (f'<p style="margin:0"><span style="color:var(--success-text);font-weight:700">'
-                       f'Active</span> &middot; {esc(plan_name or "Subscribed")}'
-                       f' &middot; {limit_label}{agreed}</p>')
-    elif status == "trial":
-        te_fmt = (time.strftime("%d %b %Y", time.localtime(trial_end))
-                  if trial_end else "soon")
-        limit_label = (f"{device_limit} device{'s' if device_limit != 1 else ''}"
-                       if device_limit else "unlimited devices")
-        status_html = (f'<p style="margin:0"><span style="color:#2563eb;font-weight:700">'
-                       f'Free Trial</span> &middot; {limit_label} &middot; '
-                       f'expires {te_fmt}</p>')
-    elif status in ("grace",):
-        ge_fmt = (time.strftime("%d %b %Y", time.localtime(grace_end))
-                  if grace_end else "soon")
-        contact_p = (f'<p class="muted" style="margin:4px 0 0">{_contact_line(contact)}</p>'
-                    if _contact_line(contact) else "")
-        status_html = (f'<p style="margin:0"><span style="color:var(--warning-text);font-weight:700">'
-                       f'Grace Period</span> &middot; pay before {ge_fmt} to '
-                       f'avoid lockout</p>{contact_p}')
-    elif status in ("canceled", "locked", "inactive"):
-        contact_p = (f'<p class="muted" style="margin:4px 0 0">{_contact_line(contact)}</p>'
-                    if _contact_line(contact) else "")
-        status_html = ('<p style="margin:0"><span style="color:var(--danger-text);font-weight:700">'
-                       'Suspended</span> &middot; choose a plan below to reactivate</p>'
-                       + contact_p)
-    else:
-        status_html = (f'<p style="margin:0"><span style="color:var(--text-faint);font-weight:700">'
-                       f'Free plan</span> &middot; {FREE_DEVICES} '
-                       f'device{"" if FREE_DEVICES == 1 else "s"} &middot; '
-                       f'choose a packet to add more</p>')
+    quoted = _quoted_account(bill)
+    current = plan_for(bill or {}) if bill else None
+    orders = orders or []
 
     note = _flash(msg, error)
 
@@ -1850,30 +1969,112 @@ def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
                       f'style="color:var(--danger-text);border-color:#dc2626">Cancel subscription</button>'
                       f'</form>')
 
-    status_box = (f'<div class="box">'
-                  f'<div style="display:flex;align-items:center;'
-                  f'justify-content:space-between;flex-wrap:wrap;gap:10px">'
-                  f'{status_html}{cancel_btn}</div>'
-                  f'</div>{cancel_note}'
-                  # No bank-details panel here. Invoices go out through
-                  # Zoho in USD, so a South African account shown on the
-                  # dashboard would be a second set of payment instructions
-                  # contradicting the one on the invoice -- and the invoice
-                  # is what somebody paying is actually reading. The
-                  # reference rides on the invoice instead, twice.
-                  + _change_packet_box(
-                      csrf, plan_name, device_count,
-                      (bill or {}).get("current_period_end"),
-                      pending=_pending_from_row(bill)))
+    # --- at-a-glance summary --------------------------------------------
+    if quoted and current:
+        plan_txt = current.get("label") or "Custom quote"
+        plan_sub = (f'{_devices_label(device_limit)} · '
+                    f'{money(current.get("price_usd") or 0)} / month')
+    elif current and status in ("active", "trialing", "grace"):
+        plan_txt = current.get("label") or _devices_label(device_limit)
+        plan_sub = f'{money(current.get("price_usd") or current.get("price") or 0)} / month'
+    elif status == "trial":
+        plan_txt = "Free trial"
+        plan_sub = _devices_label(device_limit)
+    else:
+        plan_txt = "Free plan"
+        plan_sub = _devices_label(FREE_DEVICES)
 
-    # --- packet ladder --------------------------------------------------
-    # Twenty tiers is a lot to read, so the row that actually fits this
-    # company is marked. Without it the customer has to do the arithmetic
-    # themselves, and the usual outcome of that is picking the cheapest row
-    # and hitting the device cap a week later.
-    fits = _fitting_tier(device_count)
+    if status in ("active", "trialing"):
+        status_txt, status_tone = "Active", "green"
+    elif status == "trial":
+        status_txt, status_tone = "Trial", ""
+    elif status == "grace":
+        status_txt, status_tone = "Payment due", "amber"
+    elif status in ("canceled", "locked", "inactive", "suspended"):
+        status_txt, status_tone = "Suspended", "red"
+    else:
+        status_txt, status_tone = "Free plan", ""
+
+    if status == "trial":
+        next_lbl, next_txt = "Trial ends", (_day(trial_end) or "soon")
+    elif status == "grace":
+        next_lbl, next_txt = "Pay by", (_day(grace_end) or "soon")
+    elif cpe:
+        next_lbl, next_txt = "Paid until", _day(cpe)
+    else:
+        next_lbl, next_txt = "Next payment", "—"
+
+    upgrade = _open_upgrade(orders)
+    if owed:
+        due_txt = _order_usd(owed, plan_by_name(owed.get("plan", "")))
+        due_tone = "red"
+    elif upgrade:
+        due_txt = _order_usd(upgrade, plan_by_name(upgrade.get("plan", "")))
+        due_tone = "amber"
+    else:
+        due_txt, due_tone = "Nothing due", "green"
+
+    if owed and owed.get("pay_link"):
+        primary = (f'<a class="btn" href="{esc(owed["pay_link"])}">Pay now</a>')
+        lead = "Please pay the open invoice to keep everything running."
+    elif owed:
+        primary = (f'<a class="btn" href="/billing/invoice?id='
+                   f'{int(owed["id"])}">View invoice</a>')
+        lead = "Please pay the open invoice to keep everything running."
+    elif upgrade and upgrade.get("pay_link"):
+        primary = (f'<a class="btn" href="{esc(upgrade["pay_link"])}">Pay now</a>')
+        lead = "Your plan upgrade is waiting for payment."
+    elif status == "trial" or not paid_running:
+        primary = '<a class="btn" href="#plans">Choose a plan</a>'
+        if status == "trial":
+            lead = (f"Your free trial ends on {esc(_day(trial_end) or 'soon')}. "
+                    f"Choose a plan to keep monitoring after that.")
+        elif status in ("canceled", "locked", "inactive", "suspended"):
+            lead = "Choose a plan below to switch your account back on."
+        elif status == "grace":
+            lead = "Please pay to keep your account running."
+        else:
+            lead = (f"You can monitor {_devices_label(FREE_DEVICES)} on the "
+                    f"free plan. Choose a plan to add more.")
+    else:
+        primary = ""
+        lead = (f"You are paid until {esc(ends)}. Nothing is due right now."
+                if ends else "Your account is up to date.")
+
+    contact_p = ""
+    if status in ("grace", "canceled", "locked", "inactive", "suspended"):
+        line = _contact_line(contact)
+        if line:
+            contact_p = f'<p class="muted" style="margin:8px 0 0">{line}</p>'
+
+    summary = (
+        f'<div class="box">'
+        f'<div class="bill-sum">'
+        f'<div class="tile"><div class="num">{esc(plan_txt)}</div>'
+        f'<div class="lbl">Your plan</div>'
+        f'<div class="muted" style="margin-top:6px">{esc(plan_sub)}</div></div>'
+        f'<div class="tile {status_tone}"><div class="num">{esc(status_txt)}</div>'
+        f'<div class="lbl">Account status</div></div>'
+        f'<div class="tile"><div class="num">{esc(next_txt)}</div>'
+        f'<div class="lbl">{esc(next_lbl)}</div></div>'
+        f'<div class="tile {due_tone}"><div class="num">{esc(due_txt)}</div>'
+        f'<div class="lbl">Amount due</div></div>'
+        f'</div>'
+        f'<div class="bill-hero"><p>{lead}</p>'
+        f'<div class="bill-cta">{primary}{cancel_btn}</div></div>'
+        f'{contact_p}</div>{cancel_note}')
+
+    # Change-plan is only meaningful once a paid month is running, and never
+    # for a custom quote: that price is agreed, not picked from the list.
+    change_box = ""
+    if paid_running and not quoted and not owed:
+        change_box = _change_packet_box(
+            csrf, plan_name, device_count,
+            (bill or {}).get("current_period_end"),
+            pending=_pending_from_row(bill))
+
     # A card charge needs today's published USD/ZAR rate (Yoco settles in
-    # rands). Asked once for the whole ladder: without one, no card button
+    # rands). Asked once for the whole list: without one, no card button
     # is offered rather than a charge at a rate somebody made up.
     card_rate_ok = False
     if yoco_on:
@@ -1883,127 +2084,104 @@ def _render_billing(user, bill: dict | None, pf_enabled: bool, csrf: str,
             card_rate_ok = True
         except Exception:  # noqa: BLE001 - no rate: say so, charge nothing
             card_rate_ok = False
-    # Pro rata is only a first signup. An existing customer — including one
-    # whose paid period has already ended — is shown the full monthly price,
-    # the same figure the checkout charges.
-    from .billing import BILLING_DAY, first_payment_quote
-    first_time = prorata_applies(bill)
-    plan_rows = ""
-    for p in PLANS:
-        is_current = (status in ("active", "trialing")
-                      and plan_name == p["name"])
-        per_dev = p["price_usd"] / p["devices"]
-        if is_current:
-            btn = '<span class="badge ok">Current plan</span>'
-        elif owed:
-            btn = ""
-        elif yoco_on:
-            # Priced here, on the server, from our own table. The browser
-            # sends only which packet was chosen -- never the amount, which
-            # would otherwise be a number a customer could edit before
-            # paying it.
-            # Dollars only, as every other price on the site. Yoco still
-            # settles in rands, so the checkout converts at the day's
-            # published rate and records it on the order -- and Yoco's own
-            # page shows the rand figure before the card is charged.
-            q = first_payment_quote(p["price_usd"]) if first_time else None
-            if q and q["amount"] < q["full"]:
-                to = time.strftime("%d %b", time.localtime(q["period_end"]))
-                label = f'Pay ${q["amount"]:,.2f} to {to}'
-                # Not `note`: that is the banner saying what just happened,
-                # and reusing the name here swallowed every message on this
-                # page whenever card payment was switched on.
-                price_note = (f'<div class="muted" style="font-size:11px;'
-                              f'margin-top:4px">{q["days"]} day'
-                              f'{"" if q["days"] == 1 else "s"} to the '
-                              f'{BILLING_DAY}th, then ${p["price_usd"]:,.2f} '
-                              f'a month</div>')
-            else:
-                label = f'Pay ${p["price_usd"]:,.2f} for the month'
-                price_note = ""
-            # One form around the whole ladder (below), so a single
-            # Terms & Conditions tick covers whichever button is pressed;
-            # the button itself says which packet.
-            btn = (f'<button class="btn" type="submit" name="plan" '
-                   f'value="{esc(p["name"])}" style="padding:6px 14px">'
-                   f'{label}</button>{price_note}'
-                   if card_rate_ok else
-                   f'<div class="muted" style="font-size:11px;margin-top:4px">'
-                   f'Card payment is unavailable right now. Please pay by '
-                   f'EFT.</div>')
-        elif pf_enabled:
-            btn = (f'<form method="POST" action="/billing/subscribe">'
-                   f'<input type="hidden" name="csrf" value="{csrf}">'
-                   f'<input type="hidden" name="plan" value="{esc(p["name"])}">'
-                   f'<button class="btn" type="submit" style="padding:6px 14px">'
-                   f'Subscribe</button></form>')
-        else:
-            btn = ""
-        hint = ""
-        row_style = ""
-        if fits and p["name"] == fits["name"] and not is_current:
-            hint = ('<br><span style="font-size:11px;color:#2563eb;'
-                    'font-weight:600">Fits your '
-                    f'{device_count} device{"" if device_count == 1 else "s"}'
-                    '</span>')
-            row_style = ' style="background:rgba(37,99,235,.06)"'
-        plan_rows += (f'<tr{row_style}>'
-                      f'<td><b>{esc(p["label"])}</b>{hint}</td>'
-                      f'<td>{p["devices"]}</td>'
-                      f'<td><b>${p["price_usd"]:,.2f}</b>/mo</td>'
-                      f'<td>${per_dev:,.2f}/device</td>'
-                      f'<td>{btn}</td>'
-                      f'</tr>')
-    # How to pay depends on what the server has switched on, but WHAT things
-    # cost never does. Card payment being unconfigured is an operator's
-    # problem, so the customer is told about the payment route that does work
-    # (the EFT box directly below) rather than being shown an empty page with
-    # a note about a config file they will never open.
-    pay_line = ("Pay the overdue invoice above first; after that you can "
-                "change packet here."
-                if owed else
-                "Pay by card — your packet changes the moment the payment "
-                "goes through."
-                if yoco_on else
-                "Cancel anytime." if pf_enabled
-                else "Pay monthly by EFT using the reference below.")
-    card_ladder = yoco_on and card_rate_ok and not owed
-    ladder_open = (f'<form method="POST" action="/billing/checkout">'
-                   f'<input type="hidden" name="csrf" value="{csrf}">'
-                   f'{terms_checkbox("Payments are not refundable.")}'
-                   if card_ladder else "")
-    ladder_close = "</form>" if card_ladder else ""
-    plans_html = (f'<div class="box"><h2>Choose a packet</h2>'
-                  f'<p class="muted" style="margin-top:0">Packets step in '
-                  f'{TIER_STEP}s up to {MAX_TIER_DEVICES} devices, and the '
-                  f'price per device drops as the packet grows. All prices '
-                  f'in USD, billed monthly. Every account renews on the '
-                  f'{BILLING_DAY}th. '
-                  + (f'Your first payment covers only the days until then, '
-                     f'then each payment is a full month. '
-                     if first_time else
-                     f'You pay the full monthly price. Pro rata applies only '
-                     f'when a company signs up for the first time. ')
-                  + f'{pay_line}</p>'
-                  f'{ladder_open}'
-                  f'<table><thead><tr>'
-                  f'<th>Packet</th><th>Devices</th><th>Monthly</th>'
-                  f'<th>Per device</th><th><span class="sr-only">Actions</span></th>'
-                  f'</tr></thead><tbody>{plan_rows}</tbody></table>'
-                  f'{ladder_close}</div>')
 
-    plans_html += _orders_box(orders or [])
+    first_time = prorata_applies(bill)
+
+    if quoted:
+        plans_html = _quoted_plan_box(bill)
+    else:
+        # Twenty tiers is a lot to read, so the card that actually fits this
+        # company is marked. Without it the customer has to do the arithmetic
+        # themselves, and the usual outcome of that is picking the cheapest
+        # plan and hitting the device cap a week later.
+        pay_line = ("Pay the overdue invoice above first. After that you can "
+                    "change plan here."
+                    if owed else
+                    "Pick the plan that fits, then pay by card. It switches "
+                    "on as soon as the payment goes through."
+                    if yoco_on and not paid_running else
+                    "Need a different size? Use Change your plan above."
+                    if paid_running else
+                    "Cancel anytime." if pf_enabled
+                    else "Pay monthly by bank transfer. The reference is on "
+                    "your invoice.")
+        # Checkout is for starting or restarting a plan. A company already
+        # in a paid month changes size with Change your plan, which charges
+        # only the difference rather than a fresh full month.
+        card_ladder = (yoco_on and card_rate_ok and not owed
+                       and not paid_running)
+        ladder_open = (f'<form method="POST" action="/billing/checkout">'
+                       f'<input type="hidden" name="csrf" value="{csrf}">'
+                       f'{terms_checkbox("Payments are not refundable.")}'
+                       if card_ladder else "")
+        ladder_close = "</form>" if card_ladder else ""
+        heading = ("Your plan" if paid_running else
+                   "Plans" if owed else "Choose a plan")
+        cards = _plan_cards(
+            bill, status, plan_name, device_count, owed, yoco_on,
+            card_rate_ok, pf_enabled, csrf, first_time, paid_running)
+        current_html = ""
+        if paid_running:
+            curp = plan_by_name(plan_name)
+            if curp:
+                current_html = (
+                    f'<div class="bill-plans" style="margin-bottom:12px">'
+                    f'<div class="bill-plan current" data-devices="{curp["devices"]}">'
+                    f'<div class="nm">{esc(curp["label"])}</div>'
+                    f'<span class="badge ok">Current plan</span>'
+                    f'<div class="price">${curp["price_usd"]:,.2f} '
+                    f'<span>/ month</span></div>'
+                    f'</div></div>')
+        cards_html = f'<div class="bill-plans">{cards}</div>'
+        # A paid month already has Change your plan; an overdue invoice has
+        # to be paid first. In both cases the full list is there if they
+        # want it, without filling the page.
+        if paid_running or owed:
+            cards_html = (f'<details class="bill-how"><summary>See all plans '
+                          f'and prices</summary>{cards_html}</details>')
+        elif len(PLANS) > 8:
+            # Twenty cards at once is the wall of prices clients said they
+            # could not follow. The first rows cover a small company; the
+            # rest stay one click away, still on the page.
+            parts = [p for p in cards.split('<div class="bill-plan') if p]
+            rebuilt = ['<div class="bill-plan' + p for p in parts]
+            # Keep the current plan and the one that fits this company on
+            # the first screen, even when that size sits further down.
+            featured, rest = [], []
+            for card in rebuilt:
+                if (' current"' in card or "Fits your " in card
+                        or len(featured) < 8):
+                    featured.append(card)
+                else:
+                    rest.append(card)
+            first, extra = featured, rest
+            cards_html = f'<div class="bill-plans">{"".join(first)}</div>'
+            if extra:
+                cards_html += (
+                    f'<details class="bill-how" style="margin-top:12px">'
+                    f'<summary>See more plans</summary>'
+                    f'<div class="bill-plans" style="margin-top:12px">'
+                    f'{"".join(extra)}</div></details>')
+        plans_html = (f'<div class="box" id="plans"><h2>{heading}</h2>'
+                      f'<p class="muted" style="margin-top:0">{pay_line}</p>'
+                      f'{current_html}'
+                      f'{ladder_open}'
+                      f'{cards_html}'
+                      f'{ladder_close}</div>')
+
+    plans_html += _how_billing_works(first_time, quoted)
+    plans_html += _orders_box(orders)
     plans_html += _quote_request_box(csrf, device_count)
 
     from .billing import payment_reference
-    _cur = plan_by_name(plan_name)
+    _cur = current or plan_by_name(plan_name)
     _ref = payment_reference(user.get("org_id") or 0,
                              user.get("org_name") or "")
     waiting = ((_owed_box(owed, _ref, grace_end) if owed else "")
-               + _waiting_box(orders or [], csrf, _ref,
+               + _waiting_box(orders, csrf, _ref,
                               (_cur or {}).get("label", "")))
     inner = (f'<div class="wrap"><h1>Billing</h1>{note}'
-             f'{waiting}{status_box}{plans_html}</div>')
+             f'{waiting}{summary}{change_box}{plans_html}</div>')
     return _page("Billing", _header(user, "/billing") + inner)
 
 
@@ -2152,8 +2330,8 @@ def _render_locked(user, contact: dict | None = None,
                'settings are untouched — everything comes straight back on '
                'once payment is confirmed.</p>')
     else:
-        why = (f'<p>Your subscription has lapsed and the {GRACE_DAYS}-day '
-               f'grace period has expired. All access has been suspended.</p>')
+        why = (f'<p>Your payment is overdue and the {GRACE_DAYS} extra days '
+               f'have ended. Access is paused until this is paid.</p>')
     # What just happened -- a card payment that did not go through, say.
     # Every checkout error lands back here for a suspended company, and this
     # page used to drop it, leaving them looking at the same button.

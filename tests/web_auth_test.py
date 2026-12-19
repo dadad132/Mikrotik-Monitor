@@ -993,7 +993,7 @@ try:
 
         st, bbody = req(yo, "/billing", base=QBASE)
         check("the company can see what it has paid for, with an invoice",
-              st == 200 and "Payments" in bbody
+              st == 200 and "Invoices" in bbody
               and f"/billing/invoice?id={_order_id}" in bbody)
         st, inv = req(yo, f"/billing/invoice?id={_order_id}", base=QBASE)
         check("the invoice states the company, the packet and what was "
@@ -1430,7 +1430,7 @@ _ladder = _wa2._render_billing(
     True, "CSRF", device_count=23)
 check("every packet from 5 to the last one is offered, so a customer can buy "
       "the size they actually need instead of the nearest round number",
-      all(f'>{n}</td>' in _ladder for n in range(5, _MAXD + 1, 5)))
+      all(f'data-devices="{n}"' in _ladder for n in range(5, _MAXD + 1, 5)))
 check("the packet that fits the company's real device count is marked -- "
       "twenty rows without a pointer is a customer guessing",
       "Fits your 23 devices" in _ladder)
@@ -1455,13 +1455,13 @@ _nopf = _wa2._render_billing(
     contact={"bank_name": "Capitec", "bank_account": "1234567890"})
 check("prices still show when card payment is not switched on -- a customer "
       "deciding whether to stay needs to know what it costs either way",
-      all(f'>{n}</td>' in _nopf for n in range(5, _MAXD + 1, 5)))
+      all(f'data-devices="{n}"' in _nopf for n in range(5, _MAXD + 1, 5)))
 check("...with no subscribe buttons, since there is nothing behind them",
       'action="/billing/subscribe"' not in _nopf)
 check("...and they are pointed at what they can actually do here, which is "
-      "change packet -- the bank details live on the invoice now, where the "
+      "choose a plan -- the bank details live on the invoice now, where the "
       "person about to pay is looking",
-      "Change your packet" in _nopf and "Capitec" not in _nopf)
+      "Choose a plan" in _nopf and "Capitec" not in _nopf)
 for _leak in ("PayFast", "payfast", "config.yaml", "not configured",
               "not yet configured"):
     check(f"the billing page never says {_leak!r} to a customer -- server "
@@ -1477,7 +1477,7 @@ _over = _wa2._render_billing(
     {"org_id": 42, "email": "a@b.c", "role": "owner", "org_name": "Acme"},
     None, True, "CSRF", device_count=340)
 check("...and a company already over the line is told so in its own numbers",
-      "340 devices, which is past the largest packet" in _over)
+      "340 devices, which is past the largest plan" in _over)
 check("the quote form cannot be used to ask for a size the packets already "
       "cover, which would land as a lead that should have been a checkout",
       f'min="{_QT + 1}"' in _over)
@@ -1561,7 +1561,7 @@ check("the billing page no longer shows bank details: they would contradict "
       "the invoice, which is the document somebody paying is looking at",
       "Paying by EFT" not in _bill_html)
 check("...and it offers the thing a customer actually came here to do, "
-      "which is change packet", "Change your packet" in _bill_html)
+      "which is choose a plan", "Choose a plan" in _bill_html)
 
 # On the invoice, twice: as the reference field and written into the line,
 # where no template setting can hide it.
