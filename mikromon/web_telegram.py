@@ -11,6 +11,8 @@ from .notify.telegram import (FOLLOWUP_PRESETS, TelegramNotifier, _ids,
                               effective_telegram, followup_custom_fields,
                               followup_every, followup_from_form,
                               followup_saved_text, frequency_seconds)
+from .notify.telegram_prefs import (preference_controls, prefs_from_form,
+                                    prefs_saved_text)
 
 SEVERITIES = ("INFO", "WARNING", "CRITICAL")
 
@@ -166,6 +168,8 @@ def settings_box(tg, csrf, source="", company="") -> str:
         'token and your chat id. Leave empty to use the telegram: block in '
         'config.yaml. ' + _coverage_copy(company) + '</p>' + src +
         frequency_controls(t.get("frequency"), csrf, "/superadmin/telegram") +
+        preference_controls(t.get("message_types"), csrf,
+                            "/superadmin/telegram") +
         '<form method="POST" action="/superadmin/telegram">'
         f'<input type="hidden" name="csrf" value="{c}">'
         '<div style="display:grid;grid-template-columns:repeat(auto-fit,'
@@ -212,6 +216,13 @@ def save_from_form(auth, flat, org_id=None) -> str:
             old["org_id"] = owner
         auth.set_setting("telegram", old)
         return followup_saved_text(seconds)
+    if flat.get("set_prefs") == "1":
+        prefs = prefs_from_form(flat)
+        old["message_types"] = prefs
+        if owner is not None:
+            old["org_id"] = owner
+        auth.set_setting("telegram", old)
+        return prefs_saved_text(prefs)
     token = (flat.get("bot_token") or "").strip() or old.get("bot_token", "")
     sev = (flat.get("min_severity") or "WARNING").upper()
     saved = {
@@ -220,6 +231,8 @@ def save_from_form(auth, flat, org_id=None) -> str:
         "min_severity": sev if sev in SEVERITIES else "WARNING",
         "enabled": flat.get("enabled") == "1",
         "frequency": frequency_seconds(old.get("frequency"))}
+    if isinstance(old.get("message_types"), dict) and old.get("message_types"):
+        saved["message_types"] = old["message_types"]
     if owner is not None:
         saved["org_id"] = owner
     auth.set_setting("telegram", saved)
