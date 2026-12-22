@@ -11,8 +11,8 @@ colliding).
 
 What makes a remote user work, all of which a plan here sets up and tags:
 
-  * the interface, listening on a UDP port (13231, WireGuard's usual, unless
-    something on the router already has it)
+  * the interface, listening on a UDP port (13232, leaving 13231 for the
+    management tunnel named mikromon, unless something else already has it)
   * the subnet's gateway address on that interface
   * a firewall rule letting that UDP port in from the internet -- the default
     MikroTik firewall drops everything arriving from WAN that it did not
@@ -59,7 +59,10 @@ _RESOURCE = ("system", "resource")
 IFACE_NAME = "mikromon-users"
 TAG = "mikromon:vpnusers:"           # infrastructure rows
 PEER_TAG = "mikromon:vpnuser:"       # one per remote device, + its label
-DEFAULT_PORT = 13231
+# 13231 is reserved for the management tunnel (`mikromon`). Taking it here
+# left that interface unable to bind, which WinBox reports as not active.
+RESERVED_MGMT_PORT = 13231
+DEFAULT_PORT = 13232
 USERS_POOL = "10.11.0.0/16"          # one /24 per router
 KEEPALIVE = 25
 
@@ -107,8 +110,17 @@ def read(pusher, cfg) -> dict:
     mine = next((i for i in ifaces if str(i.get("comment", "")) == TAG + "if"),
                 None)
     out["iface"] = mine
-    out["used_ports"] = sorted({int(i.get("listen-port") or 0) for i in ifaces
-                                if i is not mine and str(i.get("listen-port", "")).isdigit()})
+    used = set()
+    for i in ifaces:
+        if i is mine:
+            continue
+        try:
+            port = int(str(i.get("listen-port") or 0).strip() or 0)
+        except (TypeError, ValueError):
+            port = 0
+        if port:
+            used.add(port)
+    out["used_ports"] = sorted(used)
     addrs = _safe(api, _ADDR)
     out["addr"] = next((a for a in addrs
                         if str(a.get("comment", "")) == TAG + "addr"), None)
@@ -187,11 +199,21 @@ def reachability(cur: dict, hub_seen_ip: str = "") -> dict:
             "why": "No public address could be found for this router."}
 
 
+def _listen_port(row) -> int:
+    try:
+        return int(str((row or {}).get("listen-port") or 0).strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 def _port(cur: dict) -> int:
     iface = cur.get("iface")
-    if iface and str(iface.get("listen-port", "")).isdigit():
-        return int(iface["listen-port"])
     used = set(cur.get("used_ports") or [])
+    used.add(RESERVED_MGMT_PORT)
+    current = _listen_port(iface) if iface else 0
+    # Keep an existing port unless it collides with the management tunnel.
+    if current and current != RESERVED_MGMT_PORT:
+        return current
     port = DEFAULT_PORT
     while port in used:
         port += 1
@@ -315,7 +337,8 @@ def plan(pusher, cfg, flat: dict, multi: dict) -> Plan:
     net = ipaddress.ip_network(subnet)
     gw = f"{net.network_address + 1}/{net.prefixlen}"
     ops = []
-    if cur.get("iface") is None:
+    iface = cur.get("iface")
+    if iface is None:
         ops.append(Operation(
             "add", _WG, {"name": IFACE_NAME, "listen-port": str(port),
                          "comment": TAG + "if"},
@@ -324,6 +347,16 @@ def plan(pusher, cfg, flat: dict, multi: dict) -> Plan:
                  f"management tunnel)",
             inverse=Operation("remove", _WG, {},
                               desc=f"remove interface '{IFACE_NAME}'")))
+    elif _listen_port(iface) != port:
+        ops.append(Operation(
+            "set", _WG, {".id": iface[".id"], "listen-port": str(port)},
+            desc=f"move '{IFACE_NAME}' to UDP {port} so it does not share "
+                 f"the management tunnel's port",
+            inverse=Operation(
+                "set", _WG,
+                {".id": iface[".id"],
+                 "listen-port": str(iface.get("listen-port", ""))},
+                desc=f"restore '{IFACE_NAME}' listen-port")))
     if cur.get("addr") is None:
         ops.append(Operation(
             "add", _ADDR, {"address": gw, "interface": IFACE_NAME,
@@ -384,7 +417,7 @@ def _firewall_ops(api, port: int, cur: dict) -> list:
     """The three rules, each added once, at the very top so a "drop
     everything else" further down cannot shadow them."""
     rules = _safe(api, _FILTER)
-    have = {str(r.get("comment", "")) for r in rules}
+    by_comment = {str(r.get("comment", "")): r for r in rules}
     want = [
         ("in", {"chain": "input", "protocol": "udp", "dst-port": str(port),
                 "action": "accept"},
@@ -399,14 +432,25 @@ def _firewall_ops(api, port: int, cur: dict) -> list:
     ]
     ops = []
     for tag, params, desc in want:
-        if TAG + tag in have:
+        existing = by_comment.get(TAG + tag)
+        if existing is None:
+            ops.append(Operation(
+                "add", _FILTER, {**params, "comment": TAG + tag,
+                                 "place-before": 0},
+                desc=desc,
+                inverse=Operation("remove", _FILTER, {},
+                                  desc=f"remove firewall rule {TAG + tag}")))
             continue
-        ops.append(Operation(
-            "add", _FILTER, {**params, "comment": TAG + tag,
-                             "place-before": 0},
-            desc=desc,
-            inverse=Operation("remove", _FILTER, {},
-                              desc=f"remove firewall rule {TAG + tag}")))
+        if tag == "in" and str(existing.get("dst-port", "")) != str(port):
+            ops.append(Operation(
+                "set", _FILTER,
+                {".id": existing[".id"], "dst-port": str(port)},
+                desc=f"point the remote-user handshake rule at UDP {port}",
+                inverse=Operation(
+                    "set", _FILTER,
+                    {".id": existing[".id"],
+                     "dst-port": existing.get("dst-port", "")},
+                    desc="restore the remote-user handshake port")))
     return ops
 
 

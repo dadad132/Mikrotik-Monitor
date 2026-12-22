@@ -1644,7 +1644,11 @@ cfgd = FakeApi({
     WGP: [{".id": "*3", "interface": "mikromon", "public-key": "HUBKEY==",
            "endpoint-address": "102.36.140.219", "endpoint-port": "51820",
            "allowed-address": "10.10.0.0/24", "persistent-keepalive": "25s",
-           "comment": "mikromon:tunnel:hub"}]})
+           "comment": "mikromon:tunnel:hub"}],
+    ("ip", "firewall", "filter"): [
+        {".id": "*fw", "chain": "input", "in-interface": "mikromon",
+         "action": "accept", "comment": "mikromon:tunnel:fw",
+         "disabled": "false"}]})
 plan2 = F.hubtunnel_plan(Pusher(qcfg, cfgd, dry_run=True), qcfg,
                          {"endpoint": "102.36.140.219", "port": "51820",
                           "hub_pubkey": "HUBKEY==", "tunnel_ip": "10.10.0.2/24",
@@ -2079,7 +2083,9 @@ broken = FakeApi({
           "public-key": "ROUTERPUB="}],
     WGP: [{".id": "*p", "interface": "mikromon", "comment": HUBTAG + "hub",
            "endpoint-address": "102.36.140.219", "endpoint-port": "51820",
-           "last-handshake": "1m2s"}]})
+           "last-handshake": "1m2s"}],
+    ("ip", "firewall", "filter"): [
+        {".id": "*fw", "comment": "mikromon:tunnel:fw", "disabled": "false"}]})
 rep = F.wireguard_repair(broken)
 check("repair re-enables a disabled interface AND restores keepalive",
       rep["status"] == "repaired" and len(rep["applied"]) == 2
@@ -2095,7 +2101,9 @@ nohs = FakeApi({
           "running": "true", "public-key": "ROUTERPUB="}],
     WGP: [{".id": "*p", "interface": "mikromon", "comment": HUBTAG + "hub",
            "endpoint-address": "102.36.140.219", "endpoint-port": "51820",
-           "persistent-keepalive": "25s", "last-handshake": ""}]})
+           "persistent-keepalive": "25s", "last-handshake": ""}],
+    ("ip", "firewall", "filter"): [
+        {".id": "*fw", "comment": "mikromon:tunnel:fw", "disabled": "false"}]})
 rep = F.wireguard_repair(nohs)
 check("repair reports no-handshake as needing attention with guidance",
       rep["status"] == "attention" and rep["applied"] == []
@@ -2109,7 +2117,9 @@ good = FakeApi({
           "running": "true", "public-key": "ROUTERPUB="}],
     WGP: [{".id": "*p", "interface": "mikromon", "comment": HUBTAG + "hub",
            "endpoint-address": "102.36.140.219", "endpoint-port": "51820",
-           "persistent-keepalive": "25s", "last-handshake": "30s"}]})
+           "persistent-keepalive": "25s", "last-handshake": "30s"}],
+    ("ip", "firewall", "filter"): [
+        {".id": "*fw", "comment": "mikromon:tunnel:fw", "disabled": "false"}]})
 rep = F.wireguard_repair(good)
 check("repair reports a healthy tunnel and changes nothing",
       rep["status"] == "healthy" and rep["applied"] == [] and not good.executed)

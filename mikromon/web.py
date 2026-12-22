@@ -44,7 +44,7 @@ from .push import nat as _nat
 from .auth import AuthStore
 from .config import DEFAULT_CHECKS
 from .metrics import MetricsStore
-from .util import human_bps, human_duration
+from .util import as_bool, human_bps, human_duration
 from .web_shared import (
     esc, confirm_attr, _flash, _BRAND, _SAFE_CHECK_SECONDS, _PAGE_CSS,
     _SHELL_CSS, _AI_CSS, _header, _page, parse_multipart_form,
@@ -5004,6 +5004,19 @@ def _org_wg_addresses(hub, devices_db, org_id) -> list:
     for rw in (hub.get("roadwarriors") or {}).values():
         if rw.get("org_id") == org_id and rw.get("ip"):
             out.add(f"{rw['ip']}/32")
+    # The on-demand WinBox/WebFig proxy sits on the hub and connects to the
+    # router over the tunnel, so the router sees the hub's own address
+    # (10.10.0.1) as the source. Without it, the optional "restrict to this
+    # company's WireGuard presence" lock would refuse a login that arrived
+    # through the hub — the path that is supposed to work from anywhere.
+    try:
+        import ipaddress as _ipa
+        net = _ipa.ip_network(
+            (hub or {}).get("subnet") or _HUB_SUBNET_DEFAULT, strict=False)
+        hub_ip = str(next(net.hosts()))
+        out.add(f"{hub_ip}/32")
+    except (ValueError, StopIteration):
+        out.add("10.10.0.1/32")
     return sorted(out)
 
 
@@ -6015,13 +6028,15 @@ def _provision_script(name, raw, pwuser, pwd, *,
         L.append(s)
 
     def user_block(uname, upwd, group):
-        # create if missing, else just (re)set password + group — idempotent
+        # create if missing, else just (re)set password + group — idempotent.
+        # address="" clears a leftover source lock so the login works from
+        # anywhere (LAN, public IP, VPN, or the hub WinBox proxy).
         a(":if ([:len [/user find name=" + uname + "]] = 0) do={")
         a('  /user add name=' + uname + ' password="' + upwd + '" group=' + group
           + ' comment="mikromon-managed"')
         a("} else={")
         a('  /user set [/user find name=' + uname + '] password="' + upwd
-          + '" group=' + group)
+          + '" group=' + group + ' address=""')
         a("}")
 
     a(f"# === mikromon provisioning for {name} ===")
@@ -6051,6 +6066,16 @@ def _provision_script(name, raw, pwuser, pwd, *,
         a("# 4) hardening - turn off legacy plaintext services (idempotent)")
         a("/ip service set telnet disabled=yes")
         a("/ip service set ftp disabled=yes")
+    a("")
+    a("# 4a) WinBox login must work from anywhere: enable the service and")
+    a("#     clear any leftover source-address lock. The Restrict management")
+    a("#     access tab can still lock it later; provisioning puts it back.")
+    a("/ip service set winbox disabled=no")
+    a(':do { /ip service set winbox address="" } on-error={}')
+    a("{")
+    a(':do { :local mmwf [:parse "/ip service set winbox available-from=\\"\\""] ; '
+      "$mmwf } on-error={}")
+    a("}")
     if hub_ip and hub_pubkey and wg_priv and tunnel_ip:
         port = hub_port or "51820"
         _sn_base = ".".join((subnet or _HUB_SUBNET_DEFAULT).split("/")[0].split(".")[:2])
@@ -6110,13 +6135,46 @@ def _provision_script(name, raw, pwuser, pwd, *,
         a("# WireGuard dial-home tunnel (RouterOS 7.1+)")
         a("# Add interface if absent, then always sync settings so re-running")
         a("# this script picks up a new key (generated each time you provision).")
+        a("# UDP 13231 is reserved for this management interface. Remote-user")
+        a("# WireGuard used to be able to take the same port, which left")
+        a("# mikromon enabled but not running — WinBox then shows it as not")
+        a("# active. Move our own remote-user interface off that port first;")
+        a("# if a customer interface already holds 13231, pick the next free")
+        a("# port for mikromon rather than stealing theirs.")
+        a("{")
+        a(":local mmlisten 13231")
+        a(":foreach mmid in=[/interface wireguard find] do={")
+        a("  :local mmnm [/interface wireguard get $mmid name]")
+        a("  :local mmpt [/interface wireguard get $mmid listen-port]")
+        a('  :if ($mmnm = "mikromon-users" && $mmpt = 13231) do={')
+        a("    :local mmnp 13232")
+        a("    :while ([:len [/interface wireguard find where listen-port=$mmnp]] > 0) do={")
+        a("      :set mmnp ($mmnp + 1)")
+        a("    }")
+        a("    /interface wireguard set $mmid listen-port=$mmnp")
+        a('    :do { /ip firewall filter set [find comment="mikromon:vpnusers:in"] '
+          "dst-port=$mmnp } on-error={}")
+        a("  }")
+        a("}")
+        a(":foreach mmid in=[/interface wireguard find] do={")
+        a("  :local mmnm [/interface wireguard get $mmid name]")
+        a("  :local mmpt [/interface wireguard get $mmid listen-port]")
+        a('  :if ($mmnm != "mikromon" && $mmpt = 13231) do={')
+        a("    :set mmlisten 13232")
+        a("    :while ([:len [/interface wireguard find where listen-port=$mmlisten]] > 0) do={")
+        a("      :set mmlisten ($mmlisten + 1)")
+        a("    }")
+        a("  }")
+        a("}")
         a(":if ([:len [/interface wireguard find name=mikromon]] = 0) do={")
-        a('  /interface wireguard add name=mikromon listen-port=13231 '
+        a('  /interface wireguard add name=mikromon listen-port=$mmlisten '
           'private-key="' + wg_priv + '" mtu=' + str(_WG_TUNNEL_MTU)
           + ' comment="mikromon:tunnel:if"')
         a("}")
         a("/interface wireguard set [/interface wireguard find name=mikromon] "
+          'disabled=no listen-port=$mmlisten '
           'private-key="' + wg_priv + '" mtu=' + str(_WG_TUNNEL_MTU))
+        a("}")
         # Deleting the interface orphans its address rather than removing
         # it: RouterOS keeps the row, points it at "unknown" and flags it
         # invalid. `find interface=mikromon` no longer matches that, so
@@ -6131,7 +6189,7 @@ def _provision_script(name, raw, pwuser, pwd, *,
           'comment="mikromon:tunnel:addr"')
         a("}")
         a("/ip address set [/ip address find interface=mikromon] "
-          "address=" + tunnel_ip + "/16")
+          "address=" + tunnel_ip + "/16 disabled=no")
         # Same orphaning applies to peers: a deleted interface leaves its
         # peer rows behind. The set below re-points ONE of them, so any
         # extras from earlier cycles would linger and compete.
@@ -6163,10 +6221,13 @@ def _provision_script(name, raw, pwuser, pwd, *,
           'comment="mikromon:tunnel:fw"]] = 0) do={')
         a('  /ip firewall filter add chain=input in-interface=mikromon '
           'action=accept comment="mikromon:tunnel:fw"')
+        a("} else={")
+        a('  /ip firewall filter set [find comment="mikromon:tunnel:fw"] '
+          "disabled=no")
+        a("}")
         a("  # put it FIRST so a default input drop can't block tunnel access")
         a('  /ip firewall filter move [find comment="mikromon:tunnel:fw"] '
           "destination=0")
-        a("}")
         a("")
         a("# 5a) Did the tunnel actually come up? Pasting the script has always")
         a("#     been silent about this, so a router whose config is perfect but")
@@ -6246,6 +6307,7 @@ def _provision_script(name, raw, pwuser, pwd, *,
         a("#     remotely over the tunnel (from the dashboard's Remote access)")
         a("/ip service set www disabled=no")
         a("/ip service set winbox disabled=no")
+        a(':do { /ip service set winbox address="" } on-error={}')
         if lock_api:
             a("")
             a("# 6) Lock the API to the VPN tunnel - no public exposure. WireGuard")
@@ -7898,8 +7960,8 @@ def _interfaces_table(current) -> str:
     rows = ""
     for r in ifaces:
         nm = r.get("name", "?")
-        disabled = _norm_html(r.get("disabled", "")) == "true"
-        running = _norm_html(r.get("running", "")) == "true"
+        disabled = as_bool(r.get("disabled"))
+        running = as_bool(r.get("running"))
         if disabled:
             state = '<span class="badge warn">disabled</span>'
         elif running:

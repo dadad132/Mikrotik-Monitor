@@ -1752,7 +1752,7 @@ def interfaces_read(pusher, cfg):
 
 def interfaces_summary(current, cfg):
     ifaces = current.get("ifaces", []) if isinstance(current, dict) else current
-    up = sum(1 for r in ifaces if _norm(r.get("running", "")) == "true")
+    up = sum(1 for r in ifaces if as_bool(r.get("running")))
     by_type: dict[str, int] = {}
     for r in ifaces:
         t = str(r.get("type", "?"))
@@ -1842,6 +1842,9 @@ def remote_plan(pusher, cfg, flat, multi):
     # call) — never push a user with an empty password.
     password = flat.get("_tempuser_password", "")
     if new_username and new_username not in current_users and password:
+        # The login is useless if WinBox itself is off or locked to a
+        # source range the person is not coming from.
+        ops.extend(winbox_anywhere_ops(pusher.api))
         minutes = _REMOTE_DEFAULT_MINUTES
         # web.py's _org_wg_addresses computes every address that belongs to
         # this company's own WireGuard presence (its routers' tunnel IPs,
@@ -1914,13 +1917,13 @@ def remote_test(api) -> list:
             note("warn", f"{label} (port {port}): could not read its status "
                          f"from /ip/service.")
             continue
-        if _norm(s.get("disabled", "")) == "true":
+        if as_bool(s.get("disabled")):
             note("error", f"{label} is DISABLED on this router — turn it on "
                           f"(Restrict management access tab, or run "
                           f"\"/ip service enable {svc_name}\") before it can "
                           f"be reached at all.")
             continue
-        addr = (s.get("address") or "").strip()
+        addr = _service_restriction(s)
         if addr:
             note("warn", f"{label} is restricted to {addr} — if the address "
                         f"you're connecting FROM isn't inside that range, "
@@ -3270,6 +3273,238 @@ _HUB_PEERS = ("interface", "wireguard", "peers")
 _HUB_ADDR = ("ip", "address")
 _HUB_TAG = "mikromon:tunnel:"
 _HUB_NAME = "mikromon"
+# UDP port reserved for the management tunnel. Remote-user WireGuard used to
+# default to the same port, so a unit that enabled remote users before (or
+# without) the tunnel ended up with two interfaces fighting over 13231 —
+# RouterOS then leaves one of them not running, which is the "mikromon
+# interface is not active" report on some units.
+_HUB_LISTEN_PORT = 13231
+_HUB_MTU = 1280
+_TUNNEL_FW_COMMENT = _HUB_TAG + "fw"
+_VPNUSERS_IFACE = "mikromon-users"
+_VPNUSERS_FW_IN = "mikromon:vpnusers:in"
+
+
+def _listen_port(row) -> int:
+    """WireGuard listen-port as an int. librouteros may hand it back as a
+    number, and a missing value is 0 rather than a crash."""
+    try:
+        return int(str((row or {}).get("listen-port") or 0).strip() or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _wg_used_ports(ifaces, *, skip_name=None) -> set:
+    used = set()
+    for row in ifaces or []:
+        if skip_name and str(row.get("name", "")) == skip_name:
+            continue
+        port = _listen_port(row)
+        if port:
+            used.add(port)
+    return used
+
+
+def _free_wg_port(used, start) -> int:
+    port = int(start)
+    while port in used:
+        port += 1
+    return port
+
+
+def _service_restriction(row) -> str:
+    """The source-address lock on an /ip service row, under either the
+    classic `address` name or RouterOS 7.24's `available-from`."""
+    if not row:
+        return ""
+    return str(row.get("address") or row.get("available-from") or "").strip()
+
+
+def winbox_anywhere_ops(api) -> list:
+    """Operations that make WinBox reachable with no source-address lock.
+
+    EasyMikroTik's WinBox logins (the management user, a temporary Remote
+    access login, a Temp Access login) are only useful if the WinBox
+    service itself will accept the connection. A leftover `address=` /
+    `available-from=` restriction, or a disabled service, drops the session
+    with no error — which looks like a bad password. The Restrict
+    management access tab can still lock WinBox later; provisioning and
+    issuing a login put it back to "from anywhere", which is the default
+    this product promises.
+    """
+    ops = []
+    try:
+        services = api.fetch(_SERVICE)
+    except Exception:  # noqa: BLE001
+        return ops
+    row = next((s for s in services if s.get("name") == "winbox"), None)
+    if row is None:
+        return ops
+    params = {".id": row[".id"]}
+    if as_bool(row.get("disabled")):
+        params["disabled"] = "no"
+    if _service_restriction(row):
+        params["address"] = ""
+        if "available-from" in row:
+            params["available-from"] = ""
+    if len(params) == 1:
+        return ops
+    ops.append(Operation(
+        "set", _SERVICE, params,
+        desc="enable WinBox and allow it from anywhere",
+        inverse=Operation(
+            "set", _SERVICE,
+            {".id": row[".id"],
+             "disabled": row.get("disabled", "no"),
+             "address": row.get("address", ""),
+             **({"available-from": row.get("available-from", "")}
+                if "available-from" in row else {})},
+            desc="restore WinBox service settings")))
+    return ops
+
+
+def _hub_tunnel_heal_ops(api) -> list:
+    """Keep the management WireGuard interface able to run.
+
+    Re-enables a disabled `mikromon` interface, moves EasyMikroTik's own
+    remote-user interface off UDP 13231 if it took that port first, picks
+    a free listen-port when a customer interface already holds 13231, and
+    restores the tunnel address plus the input-accept firewall rule the
+    paste-script adds (zero-touch provisioning used to skip that rule, so
+    a default drop-input firewall silently blocked WinBox over the
+    tunnel).
+    """
+    ops = []
+    try:
+        ifaces = api.fetch(_HUB_WG)
+    except Exception:  # noqa: BLE001
+        return ops
+    users = next((w for w in ifaces
+                  if str(w.get("name", "")) == _VPNUSERS_IFACE), None)
+    hub = next((w for w in ifaces
+                if str(w.get("name", "")) == _HUB_NAME), None)
+    used = _wg_used_ports(ifaces)
+
+    # Remote users must never sit on the management port. Move them first
+    # so mikromon can bind 13231.
+    if users is not None and _listen_port(users) == _HUB_LISTEN_PORT:
+        used.discard(_HUB_LISTEN_PORT)
+        new_port = _free_wg_port(used, _HUB_LISTEN_PORT + 1)
+        ops.append(Operation(
+            "set", _HUB_WG,
+            {".id": users[".id"], "listen-port": str(new_port)},
+            desc=f"move {_VPNUSERS_IFACE} off UDP {_HUB_LISTEN_PORT} "
+                 f"onto {new_port} so the management tunnel can bind",
+            inverse=Operation(
+                "set", _HUB_WG,
+                {".id": users[".id"],
+                 "listen-port": str(_HUB_LISTEN_PORT)},
+                desc=f"put {_VPNUSERS_IFACE} back on UDP {_HUB_LISTEN_PORT}")))
+        try:
+            for rule in api.fetch(_FILTER):
+                if str(rule.get("comment", "")) == _VPNUSERS_FW_IN:
+                    ops.append(Operation(
+                        "set", _FILTER,
+                        {".id": rule[".id"], "dst-port": str(new_port)},
+                        desc=f"point the remote-user handshake rule at "
+                             f"UDP {new_port}",
+                        inverse=Operation(
+                            "set", _FILTER,
+                            {".id": rule[".id"],
+                             "dst-port": rule.get("dst-port",
+                                                  str(_HUB_LISTEN_PORT))},
+                            desc="restore the remote-user handshake port")))
+        except Exception:  # noqa: BLE001
+            pass
+        used.add(new_port)
+        ifaces = [dict(w, **({"listen-port": str(new_port)}
+                             if w.get(".id") == users.get(".id") else {}))
+                  for w in ifaces]
+
+    want_port = _HUB_LISTEN_PORT
+    taken_by_other = any(
+        str(w.get("name", "")) != _HUB_NAME
+        and _listen_port(w) == _HUB_LISTEN_PORT
+        for w in ifaces)
+    if taken_by_other:
+        want_port = _free_wg_port(_wg_used_ports(ifaces, skip_name=_HUB_NAME),
+                                  _HUB_LISTEN_PORT + 1)
+
+    if hub is None:
+        ops.append(Operation(
+            "add", _HUB_WG,
+            {"name": _HUB_NAME, "listen-port": str(want_port),
+             "mtu": str(_HUB_MTU), "disabled": "no",
+             "comment": _HUB_TAG + "if"},
+            desc="add WireGuard interface mikromon"))
+    else:
+        changed = {}
+        if as_bool(hub.get("disabled")):
+            changed["disabled"] = "no"
+        current_port = _listen_port(hub)
+        # Only rewrite listen-port when we actually read one. A row that
+        # omitted the field is not evidence of a clash.
+        if current_port and current_port != want_port:
+            changed["listen-port"] = str(want_port)
+        elif current_port == _HUB_LISTEN_PORT and taken_by_other:
+            changed["listen-port"] = str(want_port)
+        mtu_now = str(hub.get("mtu") or "").strip()
+        if mtu_now and mtu_now != str(_HUB_MTU):
+            changed["mtu"] = str(_HUB_MTU)
+        if changed:
+            ops.append(Operation(
+                "set", _HUB_WG, {".id": hub[".id"], **changed},
+                desc="enable the mikromon WireGuard interface"
+                     + (f" ({', '.join(f'{k}={v}' for k, v in changed.items())})"
+                        if changed else ""),
+                inverse=Operation(
+                    "set", _HUB_WG,
+                    {".id": hub[".id"],
+                     **{k: hub.get(k, "") for k in changed}},
+                    desc="restore the mikromon WireGuard interface")))
+
+    try:
+        for addr in api.fetch(_HUB_ADDR):
+            if (str(addr.get("interface", "")) == _HUB_NAME
+                    or str(addr.get("comment", "")) == _HUB_TAG + "addr"):
+                if as_bool(addr.get("disabled")) or as_bool(addr.get("invalid")):
+                    ops.append(Operation(
+                        "set", _HUB_ADDR,
+                        {".id": addr[".id"], "disabled": "no",
+                         "interface": _HUB_NAME},
+                        desc="re-enable the tunnel address on mikromon",
+                        inverse=Operation(
+                            "set", _HUB_ADDR,
+                            {".id": addr[".id"],
+                             "disabled": addr.get("disabled", "no")},
+                            desc="restore the tunnel address")))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        rules = api.fetch(_FILTER)
+    except Exception:  # noqa: BLE001
+        rules = []
+    fw = next((r for r in rules
+               if str(r.get("comment", "")) == _TUNNEL_FW_COMMENT), None)
+    if fw is None:
+        ops.append(Operation(
+            "add", _FILTER,
+            {"chain": "input", "in-interface": _HUB_NAME,
+             "action": "accept", "comment": _TUNNEL_FW_COMMENT,
+             "place-before": 0},
+            desc="allow input from the mikromon tunnel (WinBox/API)",
+            inverse=Operation("remove", _FILTER, {},
+                              desc="remove the tunnel input accept rule")))
+    elif as_bool(fw.get("disabled")):
+        ops.append(Operation(
+            "set", _FILTER, {".id": fw[".id"], "disabled": "no"},
+            desc="re-enable the tunnel input accept rule",
+            inverse=Operation(
+                "set", _FILTER,
+                {".id": fw[".id"], "disabled": "yes"},
+                desc="disable the tunnel input accept rule")))
+    return ops
 
 
 def hubtunnel_read(pusher, cfg):
@@ -3351,7 +3586,14 @@ def hubtunnel_plan(pusher, cfg, flat, multi):
           "allowed-address": allowed, "persistent-keepalive": ka,
           "comment": _HUB_TAG + "hub"}],
         owns=_prefix_owner(_HUB_TAG + "hub"), label="hub peer")
-    return Plan(cfg.name, iface_plan.ops + addr_plan.ops + peer_plan.ops,
+    heal = _hub_tunnel_heal_ops(pusher.api)
+    # The managed-list add already creates the interface; drop a duplicate
+    # add from the healer so a first-time apply does not try twice.
+    if any(o.action == "add" and o.path == _HUB_WG for o in iface_plan.ops):
+        heal = [o for o in heal
+                if not (o.action == "add" and o.path == _HUB_WG)]
+    return Plan(cfg.name,
+                heal + iface_plan.ops + addr_plan.ops + peer_plan.ops,
                 summary="hub tunnel (wireguard)")
 
 
@@ -3417,7 +3659,7 @@ def wireguard_repair(api, *, iface=_HUB_NAME):
                       f"key and tunnel IP.")
         return _wg_report(ver, supported, steps, applied)
     note("ok", f"WireGuard interface '{iface}' exists.")
-    if _norm(wg.get("disabled", "")) == "true":
+    if as_bool(wg.get("disabled")):
         try_fix(Operation("set", _HUB_WG,
                           {".id": wg[".id"], "disabled": "no"},
                           desc=f"enable interface '{iface}'",
@@ -3426,7 +3668,29 @@ def wireguard_repair(api, *, iface=_HUB_NAME):
                               {".id": wg[".id"], "disabled": "yes"},
                               desc=f"disable interface '{iface}'")),
                 f"Interface '{iface}' was disabled.")
-    elif _norm(wg.get("running", "")) == "false":
+        try:
+            ifaces = api.fetch(_HUB_WG)
+            wg = next((r for r in ifaces if r.get("name") == iface), wg)
+        except Exception:  # noqa: BLE001
+            pass
+    # A listen-port clash with another WireGuard interface (commonly the
+    # remote-user interface, which used to default to the same UDP 13231)
+    # leaves this one enabled but not running — WinBox then shows it as
+    # not active. Heal that before judging the running flag.
+    for hop in _hub_tunnel_heal_ops(api):
+        if hop.action == "add" and hop.path == _HUB_WG:
+            continue  # already exists; the missing-interface case returned above
+        if hop.path == _HUB_WG and hop.params.get("disabled") == "no" \
+                and as_bool(wg.get("disabled")):
+            continue  # already re-enabled above
+        try_fix(hop, hop.desc[0].upper() + hop.desc[1:] + ".")
+    try:
+        ifaces = api.fetch(_HUB_WG)
+        wg = next((r for r in ifaces if r.get("name") == iface), wg)
+    except Exception:  # noqa: BLE001
+        pass
+    if (not as_bool(wg.get("disabled"))
+            and "running" in wg and not as_bool(wg.get("running"))):
         note("warn", f"Interface '{iface}' is enabled but not running yet — "
                      f"give it a moment, then re-check.")
 
@@ -3498,8 +3762,11 @@ def provision_apply(api, name, pwuser, pwd, *, harden=True, enable_api=True,
                           "comment": "mikromon-managed"},
                          desc=f"add {group} user {uname}"))
         else:
+            # Clear any address lock so this login works from anywhere —
+            # LAN, public IP, Personal VPN, or the hub WinBox proxy.
             do(Operation("set", ("user",),
-                         {".id": row[".id"], "password": upwd, "group": group},
+                         {".id": row[".id"], "password": upwd, "group": group,
+                          "address": ""},
                          desc=f"reset {group} user {uname}"))
 
     # 1) a single mikromon management user (full access — used for both polling
@@ -3525,18 +3792,29 @@ def provision_apply(api, name, pwuser, pwd, *, harden=True, enable_api=True,
                              {".id": s[".id"], "disabled": "yes"},
                              desc=f"disable {s.get('name')}"))
 
+    # WinBox must accept the management login from anywhere. Zero-touch
+    # provisioning used to leave a disabled or address-locked WinBox
+    # service untouched, so the credentials existed but could not be used
+    # except from whichever range the lock named.
+    for op in winbox_anywhere_ops(api):
+        do(op)
+    try:
+        www = next((s for s in api.fetch(("ip", "service"))
+                    if s.get("name") == "www"), None)
+        if www is not None and as_bool(www.get("disabled")):
+            do(Operation("set", ("ip", "service"),
+                         {".id": www[".id"], "disabled": "no"},
+                         desc="enable WebFig"))
+    except Exception:  # noqa: BLE001
+        pass
+
     # 4) WireGuard dial-home tunnel (RouterOS 7.1+) — only if the hub is ready
     router_pub = ""
     if hub_pubkey and tunnel_ip:
+        for op in _hub_tunnel_heal_ops(api):
+            do(op)
         wg = next((w for w in api.fetch(_HUB_WG)
                    if w.get("name") == _HUB_NAME), None)
-        if wg is None:
-            do(Operation("add", _HUB_WG,
-                         {"name": _HUB_NAME, "listen-port": "13231",
-                          "comment": _HUB_TAG + "if"},
-                         desc="add WireGuard interface mikromon"))
-            wg = next((w for w in api.fetch(_HUB_WG)
-                       if w.get("name") == _HUB_NAME), None)
         router_pub = (wg or {}).get("public-key", "")
         # Use /16 so that any 10.10.x.x device IP works regardless of the third
         # octet that _alloc_tunnel_ip randomises.
@@ -3547,6 +3825,15 @@ def provision_apply(api, name, pwuser, pwd, *, harden=True, enable_api=True,
             do(Operation("add", _HUB_ADDR,
                          {"address": tunnel_ip + "/16", "interface": _HUB_NAME,
                           "comment": _HUB_TAG + "addr"}, desc="add tunnel address"))
+        else:
+            addr = next(a for a in api.fetch(_HUB_ADDR)
+                        if a.get("interface") == _HUB_NAME)
+            want = tunnel_ip + "/16"
+            if str(addr.get("address", "")) != want or as_bool(addr.get("disabled")):
+                do(Operation("set", _HUB_ADDR,
+                             {".id": addr[".id"], "address": want,
+                              "interface": _HUB_NAME, "disabled": "no"},
+                             desc="sync tunnel address"))
         if not any(str(p.get("comment", "")).startswith(_HUB_TAG)
                    for p in api.fetch(_HUB_PEERS)):
             do(Operation("add", _HUB_PEERS,

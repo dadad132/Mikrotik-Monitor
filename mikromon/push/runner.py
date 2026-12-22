@@ -710,7 +710,10 @@ class Pusher:
             desc=f"auto-delete temp user at {exp_date} {exp_time}",
             inverse=Operation("remove", ("system", "scheduler"), {},
                               desc=f"cancel auto-delete for '{username}'"))
-        return Plan(self.cfg.name, [add_user, add_sched], summary="temp user")
+        from .features import winbox_anywhere_ops
+        return Plan(self.cfg.name,
+                    winbox_anywhere_ops(self.api) + [add_user, add_sched],
+                    summary="temp user")
 
     def plan_restore(self, name: str) -> Plan:
         """Restore a .backup file. RouterOS REBOOTS to apply, so this is a

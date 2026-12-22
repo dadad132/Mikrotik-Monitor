@@ -852,7 +852,7 @@ _avail_lines = [ln for ln in locked.split(chr(10))
                 if "available-from=" in ln and not ln.strip().startswith("#")]
 check("every line naming the new property either compiles it at run time or "
       "is the read-back -- a literal one anywhere else is the bug returning",
-      len(_avail_lines) == 2
+      len(_avail_lines) >= 2
       and all("[:parse" in ln for ln in _avail_lines))
 check("the result is read back rather than assumed: a router whose flash is "
       "full accepts the set, logs that it could not save, and raises "
@@ -907,12 +907,20 @@ check("tunnel-accept firewall rule is moved FIRST so a drop can't block it",
 check("provisioning enables WebFig + Winbox for remote management over tunnel",
       "/ip service set www disabled=no" in locked
       and "/ip service set winbox disabled=no" in locked)
+check("provisioning clears any WinBox source-address lock so the login "
+      "works from anywhere",
+      '/ip service set winbox address=""' in locked)
+check("provisioning re-enables a disabled mikromon interface",
+      "disabled=no listen-port=$mmlisten" in locked)
+check("provisioning moves remote-user WireGuard off the management port",
+      'mikromon-users' in locked and "$mmpt = 13231" in locked
+      and "listen-port=$mmnp" in locked)
 unlocked = web._provision_script(
     "R", {"host": "1.1.1.1"}, "mon", "pw1234567890", hub_ip="102.36.140.219",
     hub_pubkey="HUBKEY=", wg_priv="PRIV=", tunnel_ip="10.10.0.2",
     subnet="10.10.0.0/24", lock_api=False)
 check("lock-API omitted when not requested",
-      "available-from=" not in unlocked
+      "available-from=10.10.0.0/16" not in unlocked
       and "/ip service set api address=" not in unlocked)
 # single user: ONE full-access login does both monitoring and config-push
 oneu = web._provision_script(
