@@ -152,6 +152,24 @@ check("the site's own networks are offered, not the WAN, the management "
       "tunnel or ours", cur["lan_subnets"] == ["192.168.88.0/24"])
 check("the management tunnel's port is taken, so remote users get the next "
       "one", vu._port(cur) == 13232)
+bare = FakeRouter()
+bare.tables[("interface", "wireguard")] = []
+fd_bare = FakeDevice(bare)
+fd_bare.connect()
+cur_bare = vu.read(types.SimpleNamespace(api=push_pkg.api.PushApi(fd_bare)), cfg)
+check("remote users never take UDP 13231, even when the management tunnel "
+      "is not on the router yet",
+      vu._port(cur_bare) == 13232)
+legacy = FakeRouter()
+legacy.tables[("interface", "wireguard")].append(
+    {".id": "*u", "name": "mikromon-users", "listen-port": "13231",
+     "comment": "mikromon:vpnusers:if"})
+fd_legacy = FakeDevice(legacy)
+fd_legacy.connect()
+cur_legacy = vu.read(types.SimpleNamespace(api=push_pkg.api.PushApi(fd_legacy)),
+                     cfg)
+check("an existing remote-user interface that took 13231 is moved off it",
+      vu._port(cur_legacy) == 13232)
 r = vu.reachability(cur)
 check("a router with a public address on its main line is reachable there",
       r["ok"] and r["endpoint"] == "41.1.2.3")
