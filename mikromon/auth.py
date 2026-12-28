@@ -1273,8 +1273,8 @@ class AuthStore:
             self.db.commit()
 
     def get_smtp(self) -> dict | None:
-        """The SMTP relay the superadmin configured in the dashboard, or None to
-        fall back to the smtp: block in config.yaml."""
+        """The mail server the superadmin configured in Platform admin, or
+        None to fall back to the smtp: block in config.yaml."""
         d = self.get_setting("smtp")
         return d if isinstance(d, dict) and d.get("host") else None
 

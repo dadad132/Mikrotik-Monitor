@@ -691,7 +691,8 @@ def _cmd_demo(args) -> int:
 def _cmd_test_email(config) -> int:
     notifiers = build_notifiers(config)
     if not notifiers:
-        print("No notifiers configured (add an 'smtp:' section).",
+        print("No notifiers configured (set email in Platform admin, "
+              "or add an 'smtp:' section).",
               file=sys.stderr)
         return 2
     for n in notifiers:

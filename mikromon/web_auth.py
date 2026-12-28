@@ -2795,40 +2795,97 @@ def _plan_select(org_id, current_plan, csrf) -> str:
             f'style="font-size:12px;padding:2px 8px">Set</button></form>')
 
 
-def _smtp_settings_box(smtp, csrf) -> str:
-    """Superadmin email-relay settings form (stored in the DB, not config.yaml)."""
+def _smtp_settings_box(smtp, csrf, test_to: str = "") -> str:
+    """Superadmin email settings: own mail server, stored sealed in auth.db."""
     s = smtp or {}
-    def v(k, d=""):
-        return esc(str(s.get(k, d)))
-    chk = lambda k, on: " checked" if s.get(k, on) else ""
-    has_pw = "•••••• (saved)" if s.get("password") else ""
+    imap = s.get("imap") if isinstance(s.get("imap"), dict) else {}
+
+    def v(src, k, d=""):
+        return esc(str((src or {}).get(k, d)))
+
+    enc = str(s.get("encryption") or (
+        "ssl" if s.get("use_ssl") else
+        "starttls" if s.get("use_tls", True) else "none"))
+    def opt(value, label):
+        sel = " selected" if enc == value else ""
+        return f'<option value="{value}"{sel}>{label}</option>'
+
+    has_pw = "•••••• (saved)" if s.get("password_saved") or s.get("password") else ""
+    imap_pw = ("•••••• (saved)" if imap.get("password_saved") or imap.get("password")
+               else "")
+    imap_ssl = " checked" if imap.get("use_ssl", True) else ""
+    source = s.get("source") or ""
+    source_note = ""
+    if source == "config":
+        source_note = ('<p class="muted">These values currently come from '
+                       'config.yaml. Save them here to manage mail from this '
+                       'page; saved Platform settings take effect immediately.</p>')
+    elif source == "platform":
+        source_note = ('<p class="muted">Saved Platform settings are in use. '
+                       'Changes apply immediately — no restart needed.</p>')
     return (
-        f'<div class="box"><h2>Email (SMTP) settings</h2>'
-        f'<p class="muted">The relay used to send WAN-alert emails to every '
-        f'company. Set it here once — no need to edit config.yaml. Companies pick '
-        f'their own recipient addresses on their Company details page.</p>'
+        f'<div class="box" id="email"><h2>Email settings</h2>'
+        f'<p class="muted">Send alerts, invoices, password resets and other '
+        f'system mail from your own mail server. Any standard SMTP server '
+        f'works — set the host, port, encryption, username and password your '
+        f'provider gave you. Companies still pick their own recipient '
+        f'addresses on Company details.</p>'
+        f'{source_note}'
         f'<form method="POST" action="/superadmin/smtp">'
         f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+        f'<h3 style="margin:12px 0 8px;font-size:15px">Outgoing mail (SMTP)</h3>'
         f'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">'
-        f'<label>SMTP host<br><input name="host" value="{v("host")}" '
-        f'placeholder="mail-eu.smtp2go.com" style="width:100%"></label>'
-        f'<label>Port<br><input name="port" value="{v("port","587")}" '
-        f'placeholder="2525" style="width:100%"></label>'
-        f'<label>Username<br><input name="username" value="{v("username")}" '
-        f'style="width:100%"></label>'
-        f'<label>Password<br><input name="password" type="password" '
+        f'<label>SMTP host / server<br><input name="host" value="{v(s, "host")}" '
+        f'placeholder="mail.yourdomain.com" style="width:100%"></label>'
+        f'<label>Port<br><input name="port" value="{v(s, "port", "587")}" '
+        f'placeholder="587" style="width:100%"></label>'
+        f'<label>Encryption<br><select name="encryption" style="width:100%">'
+        f'{opt("starttls", "STARTTLS (typically 587)")}'
+        f'{opt("ssl", "SSL/TLS (typically 465)")}'
+        f'{opt("none", "None (typically 25)")}'
+        f'</select></label>'
+        f'<label>Username<br><input name="username" value="{v(s, "username")}" '
+        f'placeholder="noreply@yourdomain.com" style="width:100%"></label>'
+        f'<label>Password<br><input name="password" type="password" value="" '
+        f'autocomplete="new-password" '
         f'placeholder="{has_pw or "SMTP password"}" style="width:100%"></label>'
-        f'<label>From address<br><input name="from_addr" value="{v("from_addr")}" '
-        f'placeholder="alerts@yourdomain.com" style="width:100%"></label>'
+        f'<label>From email<br><input name="from_addr" value="{v(s, "from_addr")}" '
+        f'placeholder="noreply@yourdomain.com" style="width:100%"></label>'
+        f'<label>From name<br><input name="from_name" value="{v(s, "from_name")}" '
+        f'placeholder="EasyMikroTik" style="width:100%"></label>'
+        f'<label>Reply-To<br><input name="reply_to" value="{v(s, "reply_to")}" '
+        f'placeholder="optional" style="width:100%"></label>'
         f'<label>Subject prefix<br><input name="subject_prefix" '
-        f'value="{v("subject_prefix","[EasyMikrotik]")}" style="width:100%"></label>'
+        f'value="{v(s, "subject_prefix", "[EasyMikrotik]")}" style="width:100%"></label>'
+        f'</div>'
+        f'<p class="muted" style="margin:10px 0 6px">Leave the password blank '
+        f'to keep the one already saved. It is stored encrypted and never shown '
+        f'again.</p>'
+        f'<h3 style="margin:16px 0 8px;font-size:15px">IMAP details (optional)</h3>'
+        f'<p class="muted">Outgoing emails are sent over SMTP. IMAP details are '
+        f'saved for mailbox access and reference.</p>'
+        f'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px">'
+        f'<label>IMAP host<br><input name="imap_host" value="{v(imap, "host")}" '
+        f'placeholder="mail.yourdomain.com" style="width:100%"></label>'
+        f'<label>IMAP port<br><input name="imap_port" value="{v(imap, "port", "993")}" '
+        f'placeholder="993" style="width:100%"></label>'
+        f'<label>IMAP username<br><input name="imap_username" '
+        f'value="{v(imap, "username")}" style="width:100%"></label>'
+        f'<label>IMAP password<br><input name="imap_password" type="password" '
+        f'value="" autocomplete="new-password" '
+        f'placeholder="{imap_pw or "IMAP password"}" style="width:100%"></label>'
         f'</div>'
         f'<div style="margin:10px 0"><label class="chk"><input type="checkbox" '
-        f'name="use_tls" value="1"{chk("use_tls", True)}> STARTTLS (ports 587 / '
-        f'2525)</label> &nbsp; <label class="chk"><input type="checkbox" '
-        f'name="use_ssl" value="1"{chk("use_ssl", False)}> SSL (port 465)</label>'
-        f'</div>'
+        f'name="imap_ssl" value="1"{imap_ssl}> IMAP SSL/TLS</label></div>'
         f'<button class="btn" type="submit">Save email settings</button>'
+        f'</form>'
+        f'<form method="POST" action="/superadmin/smtp-test" '
+        f'style="margin-top:12px;display:flex;flex-wrap:wrap;gap:8px;align-items:end">'
+        f'<input type="hidden" name="csrf" value="{esc(csrf)}">'
+        f'<label>Send test email to<br><input name="test_to" type="email" '
+        f'value="{esc(test_to)}" placeholder="you@yourdomain.com" '
+        f'style="min-width:240px"></label>'
+        f'<button class="btn ghost" type="submit">Send test email</button>'
         f'</form></div>')
 
 
@@ -3994,7 +4051,7 @@ def _render_superadmin(user, rows: list, backups: list, csrf: str = "",
              f'{_selfcheck_box(selfcheck or [])}'
              f'{_tunnel_health_box(tunnel_rows or [], tunnel_err)}'
              f'{quote_html}{table}'
-             f'{_smtp_settings_box(smtp, csrf)}{telegram_html}'
+             f'{_smtp_settings_box(smtp, csrf, (smtp or {}).get("test_to", ""))}{telegram_html}'
              f'{ai_html}'
              f'{_billing_contact_box(billing_contact, csrf)}'
              f'{_yoco_box(yoco, csrf, yoco_hook_url)}'

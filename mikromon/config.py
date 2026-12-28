@@ -77,6 +77,8 @@ class SmtpConfig:
     use_tls: bool = True
     use_ssl: bool = False
     from_addr: str = ""
+    from_name: str = ""
+    reply_to: str = ""
     to_addrs: list = field(default_factory=list)
     subject_prefix: str = "[MikroMon]"
     min_severity: Severity = Severity.INFO
@@ -318,6 +320,8 @@ def load_config(path: str) -> AppConfig:
             use_tls=bool(smtp_raw.get("use_tls", True)),
             use_ssl=bool(smtp_raw.get("use_ssl", False)),
             from_addr=smtp_raw.get("from_addr") or smtp_raw.get("username", ""),
+            from_name=str(smtp_raw.get("from_name") or ""),
+            reply_to=str(smtp_raw.get("reply_to") or ""),
             to_addrs=list(smtp_raw.get("to_addrs") or []),
             subject_prefix=smtp_raw.get("subject_prefix", "[MikroMon]"),
             min_severity=Severity.parse(smtp_raw.get("min_severity", "INFO"),

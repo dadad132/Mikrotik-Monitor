@@ -219,14 +219,17 @@ The essentials:
 poll_interval: 60
 confirmations: 2          # polls a problem must persist before alerting
 
-smtp:
-  host: smtp.gmail.com
-  port: 587
-  username: alerts@yourcompany.com
-  password: "app-password"        # Gmail/O365: use an App Password
-  use_tls: true
-  from_addr: alerts@yourcompany.com
-  to_addrs: [itadmin@yourcompany.com]
+# Email: set your own mail server in Super Admin → Platform → Email settings
+# (host, port, encryption, username, password). That is stored encrypted and
+# used immediately. The smtp: block in config.yaml is only a fallback:
+# smtp:
+#   host: mail.yourdomain.com
+#   port: 587
+#   username: alerts@yourcompany.com
+#   password: "app-password"        # Gmail/O365: use an App Password
+#   use_tls: true
+#   from_addr: alerts@yourcompany.com
+#   to_addrs: [itadmin@yourcompany.com]
 
 devices:
   - name: "HQ-Router"

@@ -16,17 +16,19 @@ from .telegram import TelegramNotifier
 
 def build_notifiers(config):
     notifiers: list[Notifier] = []
-    if config.smtp:
-        notifiers.append(EmailNotifier(config.smtp))
+    auth_db = getattr(config, "auth_db", None)
+    devices_db = getattr(config, "devices_db", None)
+    # YAML smtp: is optional: Platform admin can supply the mail server
+    # later, and EmailNotifier / OrgEmailNotifier re-read it on every send.
+    if config.smtp or auth_db:
+        notifiers.append(EmailNotifier(config.smtp, auth_db=auth_db))
     if getattr(config, "outbox_dir", None):
         prefix = config.smtp.subject_prefix if config.smtp else "[MikroMon]"
         notifiers.append(OutboxNotifier(config.outbox_dir, subject_prefix=prefix))
     # Multi-tenant mode: route WAN alerts to per-org recipients.
-    if (config.smtp
-            and getattr(config, "auth_db", None)
-            and getattr(config, "devices_db", None)):
+    if auth_db and devices_db:
         notifiers.append(OrgEmailNotifier(
-            config.smtp, config.auth_db, config.devices_db,
+            config.smtp, auth_db, devices_db,
             alert_log_db=getattr(config, "alert_log_db", None),
             billing_db=(getattr(config, "billing", None) or {}).get("db")))
     # Telegram: Platform admin settings (auth.db) win over config.yaml; a

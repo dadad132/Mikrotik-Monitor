@@ -144,7 +144,7 @@ cp "${SRC_DIR}/config.example.yaml" "${APP_DIR}/config.example.yaml"
 # Live config — only create on first install; never overwrite user's edits.
 if [[ ! -f "${APP_DIR}/config.yaml" ]]; then
     cp "${SRC_DIR}/config.example.yaml" "${APP_DIR}/config.yaml"
-    log "Created ${APP_DIR}/config.yaml  — edit smtp: and billing: before starting"
+    log "Created ${APP_DIR}/config.yaml  — set email in Platform admin (or smtp:) and billing: before starting"
 else
     log "${APP_DIR}/config.yaml already exists — not overwritten"
 fi
@@ -303,9 +303,11 @@ PYEOF
 # this script or in git. Set SMTP_HOST/SMTP_USER/SMTP_PASS (and optionally
 # SMTP_PORT/SMTP_FROM/SMTP_USE_TLS/SMTP_USE_SSL) before running the installer,
 # e.g.:
-#   SMTP_HOST=mail-eu.smtp2go.com SMTP_PORT=2525 \
+#   SMTP_HOST=mail.yourdomain.com SMTP_PORT=587 \
 #   SMTP_USER=noreply@yourdomain.com SMTP_PASS='...' \
 #   sudo -E bash deploy/install.sh
+# After install, the super admin can also set (or replace) these under
+# Platform admin → Email settings, without editing this file.
 # Safe to re-run — only touches the smtp: block, and only when all three
 # required vars are set. Existing smtp: settings are left alone otherwise.
 # ---------------------------------------------------------------------------

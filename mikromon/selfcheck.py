@@ -463,7 +463,7 @@ def check_smtp(smtp_cfg, probe: bool = True):
         return [_finding(
             "smtp", False, "No email server is configured",
             "Every alert this system raises has nowhere to go.",
-            "Platform admin -> Email (SMTP) settings", warn=True)]
+            "Platform admin -> Email settings", warn=True)]
     if not probe:
         return [_finding("smtp", True, f"Email is configured ({host})")]
 
@@ -552,7 +552,7 @@ def _probe_smtp(smtp_cfg):
             "smtp", False, "The email server rejected our sign-in",
             f"{host}:{port} answered: {str(exc)[:200]}. Every alert this "
             f"system raises is going nowhere.",
-            "Platform admin -> Email (SMTP) settings")]
+            "Platform admin -> Email settings")]
     except (smtplib.SMTPException, socket.timeout, socket.error, OSError,
             ssl.SSLError) as exc:
         return [_finding(
