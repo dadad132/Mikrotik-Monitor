@@ -13,6 +13,7 @@ import socket
 import ssl
 from email.message import EmailMessage
 
+from ..alert import Severity
 from . import render
 from .base import Notifier
 
@@ -35,22 +36,52 @@ def _record(ok: bool, error: str) -> None:
 class EmailNotifier(Notifier):
     name = "email"
 
-    def __init__(self, cfg):
+    def __init__(self, cfg, auth_db: str | None = None):
         self.cfg = cfg
-        self.min_severity = cfg.min_severity
+        self.auth_db = auth_db
+        self.min_severity = (getattr(cfg, "min_severity", None)
+                             or Severity.INFO)
+
+    def _live_cfg(self):
+        """Platform admin settings win over the YAML captured at startup."""
+        if not self.auth_db:
+            return self.cfg
+        from ..auth import AuthStore
+        from .org_email import effective_smtp
+        try:
+            auth = AuthStore(self.auth_db)
+        except Exception:  # noqa: BLE001
+            log.exception("EmailNotifier: cannot open auth DB")
+            return self.cfg
+        try:
+            live = effective_smtp(auth, self.cfg)
+            if live is not None:
+                self.min_severity = getattr(live, "min_severity",
+                                            self.min_severity)
+            return live
+        finally:
+            auth.close()
 
     def send(self, alerts) -> None:
-        alerts = self.applicable(alerts)
+        cfg = self._live_cfg()
+        if not cfg or not getattr(cfg, "host", ""):
+            return
+        alerts = [a for a in alerts if a.severity >= (
+            getattr(cfg, "min_severity", None) or self.min_severity)]
         if not alerts:
             return
-        self._deliver(render.subject(self.cfg.subject_prefix, alerts),
+        self._deliver(cfg, render.subject(cfg.subject_prefix, alerts),
                       render.render_text(alerts), render.render_html(alerts))
 
     def send_test(self) -> None:
-        subject = f"{self.cfg.subject_prefix} Test — monitoring is configured"
+        cfg = self._live_cfg()
+        if not cfg or not getattr(cfg, "host", ""):
+            log.warning("EmailNotifier: no email server is configured")
+            return
+        subject = f"{cfg.subject_prefix} Test — monitoring is configured"
         body = ("This is a test message from MikroTik Monitor (mikromon).\n"
                 "If you received it, email alerting is working.\n")
-        self._deliver(subject, body, f"<p>{body.replace(chr(10), '<br>')}</p>")
+        self._deliver(cfg, subject, body, f"<p>{body.replace(chr(10), '<br>')}</p>")
 
     # ----- back-compat helpers (also used by tests) -------------------------
     def _plain(self, alerts):
@@ -60,25 +91,30 @@ class EmailNotifier(Notifier):
         return render.render_html(alerts)
 
     # ----- transport --------------------------------------------------------
-    def _deliver(self, subject: str, text: str, html: str) -> None:
+    def _deliver(self, cfg, subject: str, text: str, html: str) -> None:
+        to_addrs = list(getattr(cfg, "to_addrs", None) or [])
+        if not to_addrs:
+            return
+        from ..email_settings import apply_headers
         msg = EmailMessage()
         msg["Subject"] = subject
-        msg["From"] = self.cfg.from_addr
-        msg["To"] = ", ".join(self.cfg.to_addrs)
+        msg["From"] = cfg.from_addr
+        msg["To"] = ", ".join(to_addrs)
         msg.set_content(text)
         msg.add_alternative(html, subtype="html")
+        apply_headers(msg, cfg)
 
         try:
-            if self.cfg.use_ssl:
+            if cfg.use_ssl:
                 ctx = ssl.create_default_context()
-                with smtplib.SMTP_SSL(self.cfg.host, self.cfg.port,
+                with smtplib.SMTP_SSL(cfg.host, cfg.port,
                                       timeout=20, context=ctx) as srv:
-                    self._login_send(srv, msg)
+                    self._login_send(srv, cfg, msg)
             else:
-                with smtplib.SMTP(self.cfg.host, self.cfg.port, timeout=20) as srv:
-                    if self.cfg.use_tls:
+                with smtplib.SMTP(cfg.host, cfg.port, timeout=20) as srv:
+                    if cfg.use_tls:
                         srv.starttls(context=ssl.create_default_context())
-                    self._login_send(srv, msg)
+                    self._login_send(srv, cfg, msg)
             log.info("Email sent: %s", subject)
             _record(True, "")
         except (smtplib.SMTPException, OSError, socket.error) as exc:
@@ -88,7 +124,7 @@ class EmailNotifier(Notifier):
             log.error("Failed to send email '%s': %s", subject, exc)
             _record(False, f"{type(exc).__name__}: {exc}")
 
-    def _login_send(self, srv, msg):
-        if self.cfg.username:
-            srv.login(self.cfg.username, self.cfg.password)
+    def _login_send(self, srv, cfg, msg):
+        if cfg.username:
+            srv.login(cfg.username, cfg.password)
         srv.send_message(msg)

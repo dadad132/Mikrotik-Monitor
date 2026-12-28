@@ -120,7 +120,10 @@ confirmations: 2
 startup_grace_minutes: 20
 
 # ----------------------------------------------------------------------------
-# Email / SMTP — where alerts are delivered.
+# Email — where alerts are delivered.
+# Preferred: set the mail server in Super Admin → Platform → Email settings.
+# Those values are stored encrypted in auth.db and take effect immediately.
+# The smtp: block below is only a fallback when Platform has nothing saved.
 # ----------------------------------------------------------------------------
 # telegram:                        # optional: also send alerts to Telegram
 #   bot_token: "123456:ABC-DEF..."  # from @BotFather (or set it in Platform admin)

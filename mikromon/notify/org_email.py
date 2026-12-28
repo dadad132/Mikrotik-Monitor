@@ -4,9 +4,10 @@ When the engine runs with both auth_db and devices_db configured, this notifier
 routes WAN failover / internet-down alerts to each company's configured
 recipients instead of the static smtp.to_addrs list in the YAML.
 
-The SMTP relay (host, port, credentials, from_addr / no-reply address) still
-comes from the smtp: section in config.yaml — only the destination list changes
-per organisation.
+The mail server (host, port, credentials, from_addr / no-reply address)
+comes from Platform admin email settings in auth.db, falling back to the
+smtp: section in config.yaml. Only the destination list changes per
+organisation.
 """
 from __future__ import annotations
 
@@ -45,9 +46,11 @@ _LOG_ONLY_KEYS = {"login_list_unreadable"}
 
 
 def effective_smtp(auth, fallback):
-    """Prefer the SMTP relay the superadmin configured in the dashboard (stored
-    in auth.db) over the smtp: block in config.yaml. `auth` is an open AuthStore
-    (or None). Returns a SmtpConfig; falls back unchanged when nothing is set."""
+    """Prefer the mail server the superadmin configured in Platform admin
+    (stored in auth.db) over the smtp: block in config.yaml. `auth` is an
+    open AuthStore (or None). Returns a SmtpConfig; falls back unchanged
+    when nothing is set. Read on every send, so a save takes effect
+    without a restart."""
     try:
         d = auth.get_smtp() if auth is not None else None
     except Exception:  # noqa: BLE001 — never let settings lookup break alerts
@@ -57,15 +60,30 @@ def effective_smtp(auth, fallback):
     from ..config import SmtpConfig
     prefix = (d.get("subject_prefix")
               or (fallback.subject_prefix if fallback else "[EasyMikrotik]"))
+    from_addr = (d.get("from_addr")
+                 or (fallback.from_addr if fallback else "")
+                 or d.get("username", ""))
     return SmtpConfig(
         host=d.get("host", ""), port=int(d.get("port") or 587),
         username=d.get("username", ""), password=d.get("password", ""),
         use_tls=bool(d.get("use_tls", True)), use_ssl=bool(d.get("use_ssl", False)),
-        from_addr=d.get("from_addr", ""), subject_prefix=prefix)
+        from_addr=from_addr,
+        from_name=d.get("from_name", "") or (
+            getattr(fallback, "from_name", "") if fallback else ""),
+        reply_to=d.get("reply_to", "") or (
+            getattr(fallback, "reply_to", "") if fallback else ""),
+        to_addrs=list(getattr(fallback, "to_addrs", None) or []),
+        subject_prefix=prefix,
+        min_severity=(fallback.min_severity if fallback
+                      else SmtpConfig.min_severity))
 
 
 def _smtp_send(smtp_cfg, msg: EmailMessage) -> None:
-    """Send a pre-built EmailMessage via the configured SMTP relay."""
+    """Send a pre-built EmailMessage via the configured mail server."""
+    from ..email_settings import apply_headers
+    if not smtp_cfg or not getattr(smtp_cfg, "host", ""):
+        raise RuntimeError("No email server is configured.")
+    apply_headers(msg, smtp_cfg)
     ctx = ssl.create_default_context()
     if smtp_cfg.use_ssl:
         with smtplib.SMTP_SSL(smtp_cfg.host, smtp_cfg.port,
@@ -501,6 +519,9 @@ class OrgEmailNotifier(Notifier):
 
         try:
             smtp = effective_smtp(auth, self._smtp)
+            if not smtp or not getattr(smtp, "host", ""):
+                log.warning("OrgEmailNotifier: no email server is configured")
+                return
 
             # A suspended company keeps nothing but the invoice. Alert email
             # is the part of this product people actually feel, so leaving it
@@ -570,6 +591,8 @@ class OrgEmailNotifier(Notifier):
             if not due:
                 return
             smtp = effective_smtp(auth, self._smtp)
+            if not smtp or not getattr(smtp, "host", ""):
+                return
             state_data = state.data if state is not None else {}
             prefix = smtp.subject_prefix
             for org in due:
@@ -647,6 +670,8 @@ class OrgEmailNotifier(Notifier):
                 return
             try:
                 smtp = effective_smtp(auth, self._smtp)
+                if not smtp or not getattr(smtp, "host", ""):
+                    return
                 contact = (auth.get_billing_contact() or {}).get("email", "")
                 for row in due:
                     org_id = row["org_id"]
@@ -721,6 +746,8 @@ class OrgEmailNotifier(Notifier):
                 return
             suspended = self._suspended_orgs()
             smtp = effective_smtp(auth, self._smtp)
+            if not smtp or not getattr(smtp, "host", ""):
+                return
             state_data = state.data if state is not None else {}
             for org in due:
                 if org["org_id"] in suspended:
@@ -762,6 +789,9 @@ class OrgEmailNotifier(Notifier):
 
     def _deliver(self, to_addrs: list[str], alerts, smtp=None) -> None:
         smtp = smtp or self._smtp
+        if not smtp or not getattr(smtp, "host", ""):
+            log.warning("OrgEmailNotifier: no email server is configured")
+            return
         subject = render.subject(smtp.subject_prefix, alerts)
         text = render.render_text(alerts)
         html = render.render_html(alerts)

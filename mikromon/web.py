@@ -4081,8 +4081,9 @@ def _email_upgrade_lapsed(auth, smtp_cfg, order) -> list:
     from email.message import EmailMessage
 
     from .billing import UPGRADE_HOLD_DAYS, plan_by_name
-    from .notify.org_email import _smtp_send
+    from .notify.org_email import _smtp_send, effective_smtp
     org_id = int(order.get("org_id") or 0)
+    smtp_cfg = effective_smtp(auth, smtp_cfg) if auth is not None else smtp_cfg
     if not (smtp_cfg and getattr(smtp_cfg, "host", "")) or auth is None:
         return []
     to = [u["email"] for u in (auth.list_users(org_id) or [])
@@ -4218,9 +4219,10 @@ def _email_renewal(auth, smtp_cfg, org_id, order_id, plan, amount, currency,
     (`days` left in the month). Returns who it went to; [] if nobody.
     """
     from .billing import payment_reference
-    from .notify.org_email import _smtp_send
+    from .notify.org_email import _smtp_send, effective_smtp
     from email.message import EmailMessage
 
+    smtp_cfg = effective_smtp(auth, smtp_cfg) if auth is not None else smtp_cfg
     if not (smtp_cfg and getattr(smtp_cfg, "host", "")):
         log.warning("%s: org %s invoiced but no mail server is "
                     "configured, so nothing was sent", kind, org_id)
@@ -4378,7 +4380,9 @@ def _email_reminder(auth, billing, smtp_cfg, org_id, stage,
 
     from . import billing_runner
     from .billing import money, payment_reference
-    from .notify.org_email import _smtp_send
+    from .notify.org_email import _smtp_send, effective_smtp
+
+    smtp_cfg = effective_smtp(auth, smtp_cfg) if auth is not None else smtp_cfg
 
     order = billing.open_renewal(org_id) if billing else None
     if not order:
@@ -10517,7 +10521,12 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     log.exception("superadmin: could not load quote requests")
             from .backup import list_backups
             backups = list_backups(backups_dir)
-            smtp_settings = auth.get_smtp() if auth else None
+            from .email_settings import public_settings
+            from .notify.org_email import effective_smtp
+            saved_smtp = auth.get_smtp() if auth else None
+            smtp_live = effective_smtp(auth, smtp_cfg) if auth else smtp_cfg
+            smtp_settings = public_settings(saved_smtp, smtp_cfg)
+            smtp_settings["test_to"] = (user.get("email") or "")
             hub_ip = hub_port = hub_pubkey_cur = ""
             router_count = 0
             if devices_db:
@@ -10533,7 +10542,7 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 auth, self.headers.get("Host", ""),
                 self._is_https())
             _selfcheck = _server_selfcheck(
-                devices_db, metrics_db, access_cfg, smtp_settings,
+                devices_db, metrics_db, access_cfg, smtp_live,
                 _RETENTION_DAYS_DEFAULT,
                 config_path=config_path or "",
                 runner_status=_billing_status() if billing else None,
@@ -11445,9 +11454,9 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 + "#ai")
 
         def _post_superadmin_smtp(self, user):
-            """Superadmin-only: save the platform SMTP relay in the DB so email
-            alerts work without editing config.yaml. Blank password keeps the
-            stored one (the field is masked)."""
+            """Superadmin-only: save the platform mail server in the DB so
+            email works without editing config.yaml. Blank password keeps
+            the stored one (the field is masked)."""
             if not (user and user.get("is_superadmin")):
                 return self._send(403, "forbidden")
             flat, _ = self._form()
@@ -11457,25 +11466,53 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             if auth is None:
                 return self._redirect("/superadmin?error=" +
                                       quote("Auth store is not enabled."))
-            try:
-                port = int(flat.get("port") or 587)
-            except (ValueError, TypeError):
-                port = 587
-            cfg = {
-                "host": flat.get("host", "").strip(),
-                "port": port,
-                "username": flat.get("username", "").strip(),
-                "from_addr": flat.get("from_addr", "").strip(),
-                "use_tls": flat.get("use_tls") == "1",
-                "use_ssl": flat.get("use_ssl") == "1",
-                "subject_prefix": (flat.get("subject_prefix", "").strip()
-                                   or "[EasyMikrotik]"),
-            }
-            pw = flat.get("password", "")
-            cfg["password"] = pw or (auth.get_smtp() or {}).get("password", "")
+            from .email_settings import parse_form
+            existing = auth.get_setting("smtp")
+            existing = existing if isinstance(existing, dict) else {}
+            cfg = parse_form(flat, existing)
+            # First save of values that were only in config.yaml: a blank
+            # password field must keep the YAML password, not wipe it.
+            if (not cfg.get("password") and smtp_cfg
+                    and getattr(smtp_cfg, "password", "")
+                    and not existing.get("password")):
+                cfg["password"] = smtp_cfg.password
             auth.set_smtp(cfg)
             return self._redirect("/superadmin?ok=" +
-                                  quote("Email (SMTP) settings saved."))
+                                  quote("Email settings saved.") + "#email")
+
+        def _post_superadmin_smtp_test(self, user):
+            """Superadmin-only: send a test message with the live mail
+            settings (Platform admin, else config.yaml)."""
+            if not (user and user.get("is_superadmin")):
+                return self._send(403, "forbidden")
+            flat, _ = self._form()
+            sess = self._session()
+            if sess is None or flat.get("csrf") != sess["csrf"]:
+                return self._send(400, "bad csrf token")
+            from .email_settings import friendly_smtp_error
+            from .notify.org_email import effective_smtp, send_test_email
+            smtp = effective_smtp(auth, smtp_cfg) if auth else smtp_cfg
+            if not smtp or not getattr(smtp, "host", ""):
+                return self._redirect("/superadmin?error=" + quote(
+                    "Save your email settings first: host, port, username "
+                    "and password.") + "#email")
+            to = (flat.get("test_to") or user.get("email") or "").strip()
+            if not to or "@" not in to:
+                return self._redirect("/superadmin?error=" + quote(
+                    "Enter the address the test email should go to.")
+                    + "#email")
+            try:
+                send_test_email(smtp, [to], "Platform",
+                                smtp.subject_prefix or "[EasyMikrotik]")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("platform test email failed: %s",
+                            type(exc).__name__)
+                return self._redirect("/superadmin?error=" + quote(
+                    friendly_smtp_error(
+                        exc, getattr(smtp, "password", "") or ""))
+                    + "#email")
+            return self._redirect("/superadmin?ok=" + quote(
+                f"Test email sent to {to}.") + "#email")
 
         def _post_superadmin_telegram(self, user, path):
             """Superadmin-only: save the Telegram alert settings, or send a
@@ -16519,6 +16556,8 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                 return self._post_superadmin_billing(user)
             if path == "/superadmin/smtp":
                 return self._post_superadmin_smtp(user)
+            if path == "/superadmin/smtp-test":
+                return self._post_superadmin_smtp_test(user)
             if path in ("/superadmin/telegram", "/superadmin/telegram-test"):
                 return self._post_superadmin_telegram(user, path)
             if path == "/superadmin/ai":
