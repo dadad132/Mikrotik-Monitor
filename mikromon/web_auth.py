@@ -1274,18 +1274,6 @@ def _orders_box(orders) -> str:
             f'</div>')
 
 
-def _invoice_logo() -> str:
-    """The mark and wordmark, for a document somebody prints or saves.
-
-    Inlined rather than linked: an invoice gets saved as a PDF, emailed, and
-    opened months later on a machine that cannot reach this server, and a
-    logo that resolves to a broken image then is worse than no logo.
-    """
-    from .brand import lockup_svg
-    return ('<div style="display:flex;justify-content:flex-end">'
-            + lockup_svg(34) + '</div>')
-
-
 def _pay_page(order, error: str, *, paid: bool = False,
               org_name: str = "", token: str = "") -> str:
     """Pay one invoice by card. No login, and nothing else on the page.
@@ -1631,36 +1619,6 @@ def _invoice_fields(org: dict, order: dict, contact: dict | None,
         "pay_button": pay_button,
         "pay_link": pay_link,
     }
-
-
-def _invoice_pay_block(pay_link: str, ref: str) -> str:
-    """How to pay, on the invoice itself.
-
-    An invoice gets forwarded to whoever settles the bills, and that person
-    has no login here. A button that pays it is the difference between the
-    card rail and somebody at our end reading a bank statement -- so it is
-    on the document, not only in the email that carried it.
-    """
-    if pay_link:
-        card = (f'<a href="{esc(pay_link)}" '
-                f'style="display:inline-block;background:#2563eb;color:#fff;'
-                f'text-decoration:none;padding:11px 20px;border-radius:6px;'
-                f'font-weight:700">Pay by card</a>'
-                f'<div class="muted" style="font-size:12px;margin-top:8px">'
-                f'Secured by Yoco. Your service carries on the moment the '
-                f'payment clears &mdash; nobody here has to do anything. '
-                f'Or open <code>{esc(pay_link)}</code>.</div>')
-    else:
-        card = ('<div class="muted" style="font-size:12px">To pay by card, '
-                'sign in and open the Billing tab.</div>')
-    return (f'<div style="margin-top:24px;padding:16px;border:1px solid '
-            f'var(--border);border-radius:8px">'
-            f'<div style="font-size:11px;text-transform:uppercase;'
-            f'letter-spacing:.08em;color:#64748b;margin-bottom:8px">'
-            f'How to pay</div>{card}'
-            f'<div class="muted" style="font-size:12px;margin-top:10px">'
-            f'Paying by bank transfer instead? Quote <code>{esc(ref)}</code> '
-            f'so the payment can be matched to your account.</div></div>')
 
 
 def _render_invoice(user, org: dict, order: dict, contact: dict | None,

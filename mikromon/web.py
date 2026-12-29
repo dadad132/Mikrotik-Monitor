@@ -33,7 +33,7 @@ import shutil
 import threading
 import time
 from http.cookies import SimpleCookie
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from . import guide_tabs
@@ -46,7 +46,7 @@ from .config import DEFAULT_CHECKS
 from .metrics import MetricsStore
 from .util import as_bool, human_bps, human_duration
 from .web_shared import (
-    esc, confirm_attr, _flash, _BRAND, _SAFE_CHECK_SECONDS, _PAGE_CSS,
+    esc, confirm_attr, _flash, _BRAND, _SAFE_CHECK_SECONDS,
     _SHELL_CSS, _AI_CSS, _header, _page, parse_multipart_form,
     _THEME_VARS, _THEME_INIT_JS, _THEME_TOGGLE_JS, _SKIP_LINK, _APP_DESCRIPTION,
     _theme_colours,
@@ -1399,7 +1399,7 @@ def _throughput_chart(rx_pts, tx_pts, width=284) -> str:
     )
 
 
-# _PAGE_CSS, _nav, _who, _header, _page — imported from web_shared
+# _nav, _who, _header, _page — imported from web_shared
 
 # Conditions that mean an uplink this site pays for is not carrying
 # traffic. Deliberately only these: the point of the middle state is to be
@@ -1484,11 +1484,6 @@ def _diagnosis_box(diag) -> str:
              "offline": "#b45309"}.get(kind, "#475569")
     return (f'<div class="box" style="border-left:4px solid {color}">'
             f'<h2>What\'s likely wrong</h2><p>{esc(msg)}</p></div>')
-
-
-def _wan_unhealthy(d) -> bool:
-    keys = {p["key"] for p in d["problems"]}
-    return (not d["up"]) or any("wan" in k or "internet" in k for k in keys)
 
 
 # Round-trip from THIS SERVER to a router, over the tunnel. Past this it is
@@ -1604,18 +1599,6 @@ def _donut(title, segments, size=128) -> str:
             f'<svg width="{size}" height="{size}" viewBox="0 0 {size} {size}">'
             f'{track}{"".join(arcs)}{center}</svg>'
             f'<div class="legend">{legend}</div></div>')
-
-
-def _gauge(label, pct, unit="%", good_high=False) -> str:
-    """A horizontal gauge bar, colored by how alarming the value is."""
-    pct = max(0, min(100, pct))
-    bad = (pct < 20) if good_high else (pct > 85)
-    warn = (pct < 40) if good_high else (pct > 65)
-    color = "#dc2626" if bad else ("#d97706" if warn else "#16a34a")
-    return (f'<div class="gauge"><div class="gl">{esc(label)}'
-            f'<span>{pct:.0f}{unit}</span></div>'
-            f'<div class="gbar"><i style="width:{pct:.0f}%;background:{color}"></i>'
-            f'</div></div>')
 
 
 def _render_noc_charts(devs) -> str:
@@ -2488,51 +2471,6 @@ def _facts_strip(f) -> str:
             f'{esc(note)}</p></div>')
 
 
-def _render_inventory(store, state, user, allowed) -> str:
-    devs = sorted(_all_devices(store, state, allowed),
-                  key=lambda d: d["device"].lower())
-    rows = []
-    for d in devs:
-        f = d["facts"]
-        sev = _severity(d)
-        dot = {"ok": "#16a34a", "warn": "#d97706",
-               "crit": "#dc2626"}.get(sev, "#dc2626")
-        ver = f.get("version", "—")
-        old = ver[:1] in ("5", "6")
-        ver_html = (esc(ver) + (
-            f' <a class="up" href="/device?name={quote(d["device"])}&tab=update">'
-            f'upgrade</a>' if old else ""))
-        wl = f.get("wan_links") or []
-        links = ", ".join(esc(x) for x in wl) if wl else '<span class="muted">—</span>'
-        link = f'/device?name={quote(d["device"])}'
-        rows.append(
-            f'<tr><td><span class="dot" style="background:{dot}"></span> '
-            f'<a href="{link}"><b>{esc(d["device"])}</b></a></td>'
-            f'<td>{esc(f.get("model", "—"))}</td><td>{ver_html}</td>'
-            f'<td class="muted">{esc(f.get("serial", "—"))}</td>'
-            f'<td class="muted">{esc(f.get("host", "—"))}</td>'
-            f'<td>{links}</td>'
-            f'<td><span class="badge {sev}">{"online" if d["up"] else "offline"}'
-            f'</span></td></tr>')
-    body = "".join(rows) or ('<tr><td colspan="7" class="muted">No devices to '
-                             'show yet.</td></tr>')
-    inner = (
-        f'<div class="wrap" style="max-width:1100px"><h1>Device inventory</h1>'
-        f'<div class="box">'
-        f'<input id="iq" aria-label="Search devices" '
-        f'placeholder="Search by name, model, version, serial…" '
-        f'style="width:100%;margin-bottom:12px" '
-        f'onkeyup="invFilter()"><table id="invt">'
-        f'<tr><th>Name</th><th>Model</th><th>RouterOS</th><th>Serial</th>'
-        f'<th>Host / IP</th><th>WAN uplinks</th><th>Status</th></tr>{body}'
-        f'</table></div></div>'
-        '<script>function invFilter(){var t=document.getElementById("iq")'
-        '.value.toLowerCase();document.querySelectorAll("#invt tr").forEach('
-        'function(r,i){if(i===0)return;r.style.display='
-        'r.textContent.toLowerCase().indexOf(t)>=0?"":"none";});}</script>')
-    return _page("Inventory", _header(user, "/inventory") + inner)
-
-
 def _safemode_notice(entry, now=None) -> str:
     """A box on the router's page while Safe mode is checking a change, or
     for a day after it had to undo one. Nothing once a change is kept: a
@@ -3280,29 +3218,6 @@ _ACCESS_JS = """
 </script>"""
 
 
-def _device_forget_box(name, csrf) -> str:
-    """Admin-only: remove this device from the dashboard entirely — deletes it
-    from the devices DB (if managed) and purges its metrics + saved state, so a
-    stale/orphan device that's stuck on the dashboard can be cleared from here."""
-    if not csrf:
-        return ""
-    q = esc(name)
-    return (f'<div class="box" style="border-left:4px solid #dc2626">'
-            f'<h2>Remove from dashboard</h2>'
-            f'<p class="muted">Deletes <b>{q}</b> from the device list and purges '
-            f'its metrics history and saved state.</p>'
-            f'<p class="muted">Before deleting, mikromon will attempt to connect '
-            f'to the router and <b>remove the WireGuard hub tunnel and monitoring '
-            f'user</b> so it stops dialling home. This requires the push/admin '
-            f'credentials to be set on the Devices page.</p>'
-            f'<form method="POST" action="/device/forget" onsubmit="'
-            f'{confirm_attr(f"Remove {name} from the dashboard and decommission its router config?")}">'
-            f'<input type="hidden" name="csrf" value="{csrf}">'
-            f'<input type="hidden" name="device" value="{q}">'
-            f'<div class="actions"><button class="btn red" type="submit">'
-            f'Decommission &amp; remove</button></div></form></div>')
-
-
 def _render_offboard_page(name, result, back_url, user) -> str:
     """Summary page shown after a device is deleted, describing what was cleaned
     up on the router (or why cleanup could not run)."""
@@ -3369,11 +3284,6 @@ def _gen_password(n=20) -> str:
                 and any(c.isdigit() for c in pw)
                 and any(c in _PW_SPECIALS for c in pw)):
             return pw
-
-
-def _user_slug(s) -> str:
-    out = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(s or "").strip()).strip("-")
-    return out[:32] or "mikromon"
 
 
 # --- hub (WireGuard server) settings + per-device peer registry -------------
@@ -5927,20 +5837,6 @@ def _remote_regenerate_box(name, users, csrf) -> str:
             f'<table><tr><th>Login</th><th><span class="sr-only">Actions</span></th></tr>{rows}</table></div>')
 
 
-def _hub_peers_status(peers_path: str) -> dict:
-    """Read wg-peers.conf and return which devices are registered (no root needed)."""
-    try:
-        with open(peers_path, encoding="utf-8") as f:
-            content = f.read()
-    except FileNotFoundError:
-        return {"ok": False, "error": "file not found", "names": []}
-    except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": str(exc), "names": []}
-    names = [line[2:].strip() for line in content.splitlines()
-             if line.startswith("# ") and line[2:].strip()]
-    return {"ok": True, "error": "", "names": names}
-
-
 # MTU for the dial-home tunnel. RouterOS defaults a WireGuard interface to
 # 1420, which assumes a 1500-byte path underneath. A router on PPPoE (1492),
 # LTE or CGNAT has less than that, and WireGuard sets DF -- so anything over
@@ -6382,12 +6278,6 @@ def _provision_script(name, raw, pwuser, pwd, *,
 _REVEAL_JS = ("<script>function mmReveal(b,id){var i=document.getElementById(id);"
               "if(i.type==='password'){i.type='text';b.textContent='Hide';}"
               "else{i.type='password';b.textContent='Show';}}</script>")
-
-
-def _plain_field(lbl, val):
-    return (f'<div class="f"><label class="f">{esc(lbl)}</label>'
-            f'<input readonly value="{esc(val or "")}" onclick="this.select()" '
-            f'style="width:100%;font-family:ui-monospace,monospace"></div>')
 
 
 def _secret_field(lbl, val, fid):
@@ -7678,106 +7568,6 @@ def _remote_test_box(name, csrf) -> str:
             f'Test connectivity</button></div></form></div>')
 
 
-def _hubtunnel_box(name, current, csrf="", devices_db=None) -> str:
-    """Hub-side (Ubuntu WireGuard server) setup help. deploy/install.sh sets this
-    up automatically; the Provision tab registers each device as a peer."""
-    wg = ("# Ubuntu hub - WireGuard server (deploy/install.sh does this for you):\n"
-          "sudo apt install wireguard wireguard-tools\n"
-          "# /etc/wireguard/wg0.conf — peers are applied automatically by\n"
-          "#   mikromon-wg-reload.service (triggered when the peers file changes):\n"
-          "[Interface]\nPrivateKey = <hub private key>\nAddress = 10.10.0.1/16\n"
-          "ListenPort = 51820")
-
-    peer_html = ""
-    if devices_db:
-        hub = _hub_load(_hub_path(devices_db))
-        peers_path = hub.get("wg_peers") or _WG_PEERS_DEFAULT
-        st = _hub_peers_status(peers_path)
-        if st["ok"]:
-            registered = name in st["names"]
-            count = len(st["names"])
-            dot_col = "#16a34a" if registered else "#dc2626"
-            dot_icon = "✓" if registered else "✗"
-            status_msg = (f"<b>{esc(name)}</b> is registered as a hub peer."
-                          if registered else
-                          f"<b>{esc(name)}</b> is NOT in the hub peers file — "
-                          f"re-run <b>Provision</b> or click <b>Reload peers</b> below.")
-            name_list = "".join(f'<li><code>{esc(n)}</code></li>'
-                                for n in st["names"])
-            list_html = (f'<ul style="margin:4px 0 10px 18px;font-size:12px;'
-                         f'color:#475569">{name_list}</ul>'
-                         if name_list else
-                         '<p class="muted" style="font-size:12px">'
-                         'No peers registered yet.</p>')
-            reload_form = ""
-            if csrf:
-                reload_form = (
-                    f'<form method="POST" action="/hub/reload-peers">'
-                    f'<input type="hidden" name="csrf" value="{csrf}">'
-                    f'<input type="hidden" name="device" value="{esc(name)}">'
-                    f'<button class="btn ghost" type="submit">Reload hub peers now</button>'
-                    f'</form>'
-                    f'<p class="muted" style="font-size:12px;margin-top:4px">'
-                    f'Rewrites <code>{esc(peers_path)}</code> from the saved leases and '
-                    f'triggers <code>wg syncconf</code> via the '
-                    f'<code>mikromon-wg-reload.path</code> unit. Use this if a device '
-                    f'was provisioned but the tunnel has not established.</p>')
-            peer_html = (
-                f'<h3 style="margin:16px 0 8px">Hub peer status</h3>'
-                f'<p style="color:{dot_col};margin-bottom:6px">'
-                f'{dot_icon} {status_msg}</p>'
-                f'<p class="muted" style="font-size:12px;margin-bottom:2px">'
-                f'{count} device(s) in <code>{esc(peers_path)}</code>:</p>'
-                f'{list_html}{reload_form}')
-        else:
-            reload_form = ""
-            if csrf:
-                reload_form = (
-                    f'<form method="POST" action="/hub/reload-peers">'
-                    f'<input type="hidden" name="csrf" value="{csrf}">'
-                    f'<input type="hidden" name="device" value="{esc(name)}">'
-                    f'<button class="btn ghost" type="submit">Create peers file</button>'
-                    f'</form>')
-            peer_html = (
-                f'<h3 style="margin:16px 0 8px">Hub peer status</h3>'
-                f'<p style="color:var(--danger-text)">Cannot read <code>{esc(peers_path)}</code>: '
-                f'{esc(st["error"])}</p>{reload_form}')
-
-    return (f'<div class="box"><h2>Hub (Ubuntu WireGuard server) setup</h2>'
-            f'<p class="muted">Every device dials home with <b>WireGuard</b> '
-            f'(needs RouterOS 7.1+). Run <code>sudo bash deploy/install.sh</code> '
-            f"on your Ubuntu host — it installs WireGuard, makes the hub key, and "
-            f'writes the hub\'s public key + IP where mikromon reads them. The '
-            f'<b>Provision</b> tab then generates each router\'s keypair, registers '
-            f'it as a peer on the hub, and fills the script automatically — no '
-            f'manual steps. For reference, the hub interface looks like:</p>'
-            f'<pre style="{_PRE}">{esc(wg)}</pre>'
-            f'<p class="muted">After provisioning, the device\'s <b>Host</b> is set '
-            f'to its tunnel IP and the API is locked to <code>10.10.0.0/16</code> '
-            f'(no public exposure).</p>'
-            f'{peer_html}</div>'
-            + _wg_repair_box(name, csrf))
-
-
-def _wg_repair_box(name, csrf) -> str:
-    """A button that diagnoses the WireGuard tunnel on the router and self-repairs
-    what it safely can, then shows a full report of what it found and fixed."""
-    if not csrf:
-        return ""
-    q = esc(name)
-    return (f'<div class="box"><h2>Diagnose &amp; self-repair the tunnel</h2>'
-            f'<p class="muted">Checks the WireGuard dial-home tunnel on this '
-            f'router — firmware support, the interface, the hub peer, keepalive '
-            f'and the last handshake — fixes what it safely can (re-enables a '
-            f'disabled interface, restores the keepalive), and reports clearly on '
-            f'anything that needs you. The run is recorded in the activity log.</p>'
-            f'<form method="POST" action="/device/wg-repair">'
-            f'<input type="hidden" name="csrf" value="{csrf}">'
-            f'<input type="hidden" name="device" value="{q}">'
-            f'<div class="actions"><button class="btn" type="submit">'
-            f'Diagnose &amp; repair now</button></div></form></div>')
-
-
 def _note_restart(devices_db, name, window, why, by) -> None:
     """Tell the monitor a router is being restarted from here, so it holds
     that router's alerts while it comes back (restarts.py). `window` is the
@@ -7986,10 +7776,6 @@ def _interfaces_table(current) -> str:
             f'<p class="muted">Read-only inventory: physical ports, VLANs, '
             f'bridges, tunnels, etc. — their type, link state and the IPs they '
             f'carry.</p></div>')
-
-
-def _norm_html(v) -> str:
-    return "true" if v in (True, "true") else str(v)
 
 
 def _wan_is_dialup_type(itype: str) -> bool:
@@ -9080,9 +8866,6 @@ def _render_devices(store, csrf, user, edit_name=None, msg="",
         f'<label><input type="checkbox" name="checks" value="{k}"'
         f'{" checked" if DEFAULT_CHECKS[k] else ""}> {k}</label>'
         for k in DEFAULT_CHECKS)
-
-    def vv(key, d="", p=None):
-        return esc((p or {}).get(key, d))
 
     def field_add(label, inner_html, full=False):
         cls = "f full" if full else "f"
@@ -10182,9 +9965,6 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                         events=self._recent_account_events(allowed),
                         incidents=self._open_incidents()),
                         "text/html; charset=utf-8")
-                # if path == "/inventory":
-                #     return self._send(200, _render_inventory(store, state, user,
-                #                       allowed), "text/html; charset=utf-8")
                 if path == "/device/safemode-status":
                     # Polled by the page shown after a change (_CONFIRM_JS).
                     q = parse_qs(url.query)
@@ -11976,20 +11756,6 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
             return self._redirect("/superadmin?ok=" + quote(
                 "Payment recorded, and that packet carries on."))
 
-        def _post_billing_run(self, user):
-            """Superadmin-only: run the billing pass right now."""
-            if not (user and user.get("is_superadmin")):
-                return self._send(403, "forbidden")
-            flat, _ = self._form()
-            sess = self._session()
-            if sess is None or flat.get("csrf") != sess["csrf"]:
-                return self._send(400, "bad csrf token")
-            from .billing_runner import run_once
-            raised, applied = run_once(billing, auth, force_raise=True)
-            return self._redirect("/superadmin?ok=" + quote(
-                f"Billing run finished: {raised} invoice(s) raised, "
-                f"{applied} payment(s) applied."))
-
         def _post_superadmin_yoco(self, user):
             """Superadmin-only: the two Yoco keys that switch card payment on.
 
@@ -13714,8 +13480,6 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                     elif slug == "qos":
                         extra_html += (self._voip_html(name, pusher, cfg, csrf)
                                        + _queue_script_box(name, csrf, facts))
-                    elif slug == "hubtunnel":
-                        extra_html = _hubtunnel_box(name, current, csrf, devices_db)
                     elif slug == "tunnel":
                         extra_html = _vpn_group_box(
                             name, devices_db, (user or {}).get("org_id"), csrf)
@@ -13734,9 +13498,6 @@ def make_handler(metrics_db, state_file, auth: AuthStore | None,
                         extra_html = _interfaces_table(current)
                 except (DeviceError, PushError) as exc:
                     error = str(exc)
-                    # Show hub-side diagnostics even when the device is unreachable
-                    if slug == "hubtunnel" and not _report_html:
-                        _report_html = _hubtunnel_box(name, {}, csrf, devices_db)
                 finally:
                     dev.close()
             page = _render_feature_tab(
