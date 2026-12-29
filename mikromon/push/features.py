@@ -3518,47 +3518,6 @@ def hubtunnel_read(pusher, cfg):
             "peer": peers[0] if peers else {}}
 
 
-def hubtunnel_summary(current, cfg):
-    iface = current.get("iface", {})
-    if not iface:
-        return ["No WireGuard tunnel yet. Set the hub details and Preview to "
-                "create one that dials your monitoring hub (RouterOS 7.1+)."]
-    addr = current.get("address", {}).get("address", "(no address)")
-    peer = current.get("peer", {})
-    out = [f"WireGuard '{_HUB_NAME}' present - tunnel IP {addr}",
-           f"router public key: {iface.get('public-key', '(appears after apply)')}"]
-    if peer:
-        out.append(f"dials hub {peer.get('endpoint-address', '?')}:"
-                   f"{peer.get('endpoint-port', '?')} - keepalive "
-                   f"{peer.get('persistent-keepalive', '?')}")
-    return out
-
-
-def hubtunnel_form(current, cfg):
-    peer = current.get("peer", {})
-    addr = current.get("address", {})
-    return [
-        {"type": "text", "name": "endpoint",
-         "label": "Hub address - your monitoring server's IP",
-         "value": peer.get("endpoint-address", ""),
-         "placeholder": "102.36.140.219"},
-        {"type": "text", "name": "port", "label": "Hub UDP port (WireGuard)",
-         "value": peer.get("endpoint-port", "") or "51820"},
-        {"type": "text", "name": "hub_pubkey",
-         "label": "Hub WireGuard public key",
-         "value": peer.get("public-key", ""),
-         "placeholder": "the monitoring server's WireGuard public key"},
-        {"type": "text", "name": "tunnel_ip",
-         "label": "This device's tunnel IP (with mask)",
-         "value": addr.get("address", ""), "placeholder": "10.10.0.2/24"},
-        {"type": "text", "name": "allowed",
-         "label": "Route to the hub (allowed-address)",
-         "value": peer.get("allowed-address", "") or "10.10.0.0/16"},
-        {"type": "text", "name": "keepalive", "label": "Persistent keepalive",
-         "value": peer.get("persistent-keepalive", "") or "25s"},
-    ]
-
-
 def hubtunnel_plan(pusher, cfg, flat, multi):
     endpoint = flat.get("endpoint", "").strip()
     hub_pubkey = flat.get("hub_pubkey", "").strip()

@@ -10,7 +10,7 @@ import time
 from urllib.parse import quote
 
 from .aimonitor import (MAX_RUNS, VERDICTS, backup_bytes_used, evidence_lines,
-                        provider_name, search_link, searched_label,
+                        provider_name, searched_label,
                         for_how_long, human_bytes)
 from .web_shared import esc
 
